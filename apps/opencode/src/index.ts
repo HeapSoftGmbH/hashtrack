@@ -85,6 +85,7 @@ interface Run {
 export default Plugin.define({
 	id: "hashtrack",
 	async setup(ctx) {
+		const cloud = readCloudConfig();
 		await ctx.rpc.register(Hashtrack, {
 			stats: async (input) =>
 				repoStats(scopeDirectory(input) ?? ctx.location.directory),
@@ -95,7 +96,6 @@ export default Plugin.define({
 			}),
 		});
 
-		const cloud = readCloudConfig();
 		const instanceDirectory = normalize(ctx.location.directory);
 		let version: string | undefined;
 
@@ -288,6 +288,18 @@ export default Plugin.define({
 			started.delete(message);
 		}
 
+		async function onIdle(sessionID: string): Promise<void> {
+			const session = sessions.get(sessionID);
+			if (!session) return;
+			names.delete(sessionID);
+			sessionModels.delete(sessionID);
+			await session.flush();
+			runs.delete(sessionID);
+			seenSteps.delete(sessionID);
+			seenTools.delete(sessionID);
+			pruneMessages(sessionID);
+		}
+
 		const controller = new AbortController();
 		void (async () => {
 			try {
@@ -298,6 +310,9 @@ export default Plugin.define({
 						"session.moved",
 						"session.deleted",
 						"session.execution.started",
+						"session.execution.succeeded",
+						"session.execution.failed",
+						"session.execution.interrupted",
 						"session.step.started",
 						"session.step.ended",
 						"session.step.failed",
@@ -449,20 +464,12 @@ export default Plugin.define({
 								session.addSkill(name);
 								break;
 							}
-							case "session.idle": {
-								const { sessionID } = event.data;
-								// titles live on the Session object while it is active
-								names.delete(sessionID);
-								sessionModels.delete(sessionID);
-								const session = sessions.get(sessionID);
-								if (!session) break;
-								await session.flush();
-								runs.delete(sessionID);
-								seenSteps.delete(sessionID);
-								seenTools.delete(sessionID);
-								pruneMessages(sessionID);
+							case "session.execution.succeeded":
+							case "session.execution.failed":
+							case "session.execution.interrupted":
+							case "session.idle":
+								await onIdle(event.data.sessionID);
 								break;
-							}
 						}
 					} catch (error) {
 						console.error(`hashtrack: failed to handle ${event.type}`, error);

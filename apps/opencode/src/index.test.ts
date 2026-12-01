@@ -41,14 +41,21 @@ function eventStream() {
 			}
 		},
 		close,
-		subscribe({ signal }: { signal?: AbortSignal } = {}) {
+		subscribe({
+			types,
+			signal,
+		}: {
+			types?: string[];
+			signal?: AbortSignal;
+		} = {}) {
+			const allowed = types ? new Set(types) : undefined;
 			signal?.addEventListener("abort", close);
 			return {
 				async *[Symbol.asyncIterator]() {
 					while (!closed) {
 						const next = queue.shift();
 						if (next) {
-							yield next;
+							if (!allowed || allowed.has(next.type)) yield next;
 							continue;
 						}
 						const result = await new Promise<IteratorResult<FakeEvent>>(
@@ -57,7 +64,7 @@ function eventStream() {
 							},
 						);
 						if (result.done) return;
-						yield result.value;
+						if (!allowed || allowed.has(result.value.type)) yield result.value;
 					}
 				},
 			};
@@ -631,6 +638,116 @@ describe("opencode adapter", () => {
 			);
 			expect(written).toContain('"sid":"ses-1"');
 			expect(record(cwd)).toHaveLength(0);
+		} finally {
+			rmSync(other, { recursive: true, force: true });
+		}
+	});
+
+	test("flushes on execution terminal events without session.idle", async () => {
+		await start();
+
+		const runStep = async (
+			sessionID: string,
+			assistantMessageID: string,
+			cost: number,
+		) => {
+			await emit("session.execution.started", { sessionID });
+			await emit("session.step.started", {
+				sessionID,
+				assistantMessageID,
+				agent: "build",
+				model: model(),
+				started: 1_000,
+			});
+			await emit("session.step.ended", {
+				sessionID,
+				assistantMessageID,
+				finish: "stop",
+				cost,
+				tokens: tokens(),
+			});
+		};
+
+		await emit("session.created", {
+			sessionID: "ses-ok",
+			title: "succeeded",
+			version: "2.4.3",
+			model: model(),
+		});
+		await runStep("ses-ok", "msg-1", 0.07);
+		await emit("session.execution.succeeded", { sessionID: "ses-ok" });
+		// a trailing session.idle must not write a duplicate record
+		await emit("session.idle", { sessionID: "ses-ok" });
+
+		await emit("session.created", {
+			sessionID: "ses-fail",
+			title: "failed",
+			version: "2.4.3",
+			model: model(),
+		});
+		await runStep("ses-fail", "msg-2", 0.05);
+		await emit("session.execution.failed", {
+			sessionID: "ses-fail",
+			error: { type: "unknown", message: "boom" },
+		});
+
+		await emit("session.created", {
+			sessionID: "ses-stop",
+			title: "interrupted",
+			version: "2.4.3",
+			model: model(),
+		});
+		await runStep("ses-stop", "msg-3", 0.03);
+		await emit("session.execution.interrupted", {
+			sessionID: "ses-stop",
+			reason: "user",
+		});
+
+		const recs = record(cwd);
+		expect(recs).toHaveLength(3);
+		expect(
+			recs.map((rec) => [rec.sid, rec.turns?.[0]?.totalUsage.cst]),
+		).toEqual([
+			["ses-ok", 0.07],
+			["ses-fail", 0.05],
+			["ses-stop", 0.03],
+		]);
+	});
+
+	test("keeps a remembered title when a session finishes in another location before moving in", async () => {
+		const other = mkdtempSync(join(tmpdir(), "hashtrack-opencode-other-"));
+		try {
+			await start();
+
+			await emit("session.created", {
+				sessionID: "ses-move",
+				title: "from-other",
+				version: "2.4.3",
+				model: model(),
+				location: { directory: other },
+			});
+			await emit(
+				"session.execution.succeeded",
+				{ sessionID: "ses-move" },
+				{ directory: other },
+			);
+			await emit("session.moved", {
+				sessionID: "ses-move",
+				location: { directory: cwd },
+				projectID: "prj-1",
+			});
+			await emit("session.step.ended", {
+				sessionID: "ses-move",
+				assistantMessageID: "msg-1",
+				finish: "stop",
+				cost: 0.1,
+				tokens: tokens(),
+			});
+			await emit("session.execution.succeeded", { sessionID: "ses-move" });
+
+			const recs = record(cwd);
+			expect(recs).toHaveLength(1);
+			expect(recs[0]?.sn).toBe("from-other");
 		} finally {
 			rmSync(other, { recursive: true, force: true });
 		}
