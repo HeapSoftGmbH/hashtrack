@@ -1,9 +1,12 @@
 # Hashtrack cloud API contract
 
 The hashtrack extensions talk to one HTTP API. `POST /api/ingest` uploads records;
-`GET /api/records` reads them back for the dashboard. Both use the same personal
-API token, so the dashboard shows the server's copy of a repository instead of
-the local `.hashtrack` log whenever a token is configured.
+`GET /api/project` reads one project's token and cost totals back for the status
+badges. Both use the same personal API token.
+
+The extensions never download records from the cloud. Opening the dashboard
+opens the cloud project page; the local `.hashtrack` viewer is only the
+fallback when no token is configured.
 
 Base URL is `https://www.hashtrack.ai` unless the adapter config sets
 `url` (`~/.pi/hashtrack/config.json` or `~/.config/opencode/hashtrack/config.json`).
@@ -22,33 +25,35 @@ Authorization: Bearer wit_<token>
 ```
 
 - Missing or invalid token → `401`.
-- A token belongs to one user; both endpoints only ever read or write that
-  user's records.
+- A token belongs to one user. Ingest writes only that user's records; the
+  project endpoint returns aggregates from what that user may see, never raw
+  records.
 
-## `GET /api/records`
+## `GET /api/project`
 
-Returns the records of one repository, oldest first, for the dashboard.
+Returns one project's token and cost totals, and nothing else.
 
 ```http
-GET /api/records?rep=<repository>&since=<timestamp>&until=<timestamp>
+GET /api/project?rep=<repository>
 Authorization: Bearer wit_<token>
 ```
 
 ### Query parameters
 
-| Name    | Required | Type            | Description                                                                 |
-| ------- | -------- | --------------- | --------------------------------------------------------------------------- |
-| `rep`   | yes      | string          | Repository identity, exactly as stored in a record's `rep` field.           |
-| `since` | no       | ISO-8601 string | Inclusive lower bound on the record time (`t` / `recorded_at`).             |
-| `until` | no       | ISO-8601 string | Inclusive upper bound on the record time (`t` / `recorded_at`).             |
+| Name  | Required | Type   | Description                                                       |
+| ----- | -------- | ------ | ----------------------------------------------------------------- |
+| `rep` | yes      | string | Repository identity, exactly as stored in a record's `rep` field. |
 
 `rep` is the git remote URL when the repository has one, otherwise the absolute
 root of the main checkout (shared by its linked worktrees), and the working
 directory when it is not a git repository. The client gets it from the same code
-that writes `AgentTurnRecord.rep`, so the value round-trips.
+that writes `AgentTurnRecord.rep`, so the value round-trips. The server
+canonicalizes it the same way as the project page, so ssh and https remotes of
+one repository resolve to the same totals.
 
-All parameters are URL-encoded. `since` and `until` are only filters; omitting
-both returns the full history for that repository.
+The totals cover what the token's owner may see on the project page: their own
+events, plus every contributor's events when one of their organisations has
+claimed the repository. All-time, no range.
 
 ### Response
 
@@ -56,57 +61,24 @@ both returns the full history for that repository.
 
 ```json
 {
-	"records": [
-		{
-			"t": "2026-10-30T09:42:11.123Z",
-			"sid": "ses_123",
-			"sn": "Fix the dashboard",
-			"h": "opencode",
-			"hv": "2.2.1",
-			"mod": "anthropic/claude-sonnet-4",
-			"rep": "https://github.com/example/app",
-			"branch": "main",
-			"user": { "name": "Ada", "email": "ada@example.com" },
-			"turns": [
-				{
-					"ti": 0,
-					"tools": [{ "name": "read", "isError": false }],
-					"totalUsage": {
-						"in": 1200,
-						"out": 300,
-						"cw": 0,
-						"cr": 800,
-						"tok": 2300,
-						"reason": 0,
-						"cst": 0.012
-					}
-				}
-			],
-			"skills": ["frontend-design"],
-			"metadata": {}
-		}
-	]
+	"tokens": 1234567,
+	"cost": 12.3456
 }
 ```
 
-- `records` is always present and may be empty.
-- Records are ordered by `t` ascending. A record's `sid` plus `t` is unique per
-  user; uploads of the same record are idempotent.
-- Unknown record fields are preserved and returned as uploaded, so newer
-  extensions can add fields without breaking an older server (and vice versa).
-- Response size is not capped by the contract; servers must page internally
-  rather than truncate a repository's history.
+- Both fields are always present and are zero when the project has no events.
+- No records, tools, skills or session detail leave the server.
 
 ### Errors
 
-| Status | Body                              | When                                                    |
-| ------ | --------------------------------- | ------------------------------------------------------- |
-| `400`  | `{ "error": "Bad request" }`      | Missing/empty `rep`, or an invalid `since` / `until`.    |
-| `401`  | `{ "error": "Unauthorized" }`     | Missing, malformed, or revoked token.                    |
-| `500`  | `{ "error": "Internal error" }`   | Server/storage failure. The client keeps local data.     |
+| Status | Body                              | When                                      |
+| ------ | --------------------------------- | ----------------------------------------- |
+| `400`  | `{ "error": "Bad request" }`      | Missing or empty `rep`.                   |
+| `401`  | `{ "error": "Unauthorized" }`     | Missing, malformed, or revoked token.     |
+| `500`  | `{ "error": "Internal error" }`   | Server/storage failure.                   |
 
-Any non-2xx answer is treated as "cloud unavailable": the local viewer serves
-`.hashtrack` instead, so a network outage never hides usage data.
+Any non-2xx answer is treated as "cloud unavailable": the badge keeps its local
+total, so a network outage never hides usage data.
 
 ## `POST /api/ingest`
 
@@ -161,8 +133,11 @@ Old or unknown fields must keep parsing.
 
 ## Client behavior
 
-When a token is configured, the local viewer's `/api/records` endpoint calls
-`GET /api/records` and serves that response. It falls back to the local
-`.hashtrack` files only when the request fails. The local response carries
-`X-Hashtrack-Source: cloud|local` for debugging. Without a token, nothing changes:
-the viewer reads local records only.
+Each adapter keeps the local `.hashtrack` log as its source of truth for uploads
+and offline use. When a token is configured it also calls `GET /api/project` for
+the status total; if the request fails it keeps the local total. The badge is
+the only cloud read — the extensions never fetch records.
+
+The dashboard command opens `<url>/repos/<name>`, the same cloud project page the
+web dashboard links to. Without a token it opens the bundled local viewer
+instead.

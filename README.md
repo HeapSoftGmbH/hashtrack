@@ -44,13 +44,13 @@ The file holds a Bearer token, so hashtrack tightens it to owner-only (`chmod 60
 
 Use the `www` host when setting `url` explicitly: the apex `hashtrack.ai` answers with a cross-origin redirect, and `fetch` drops the `Authorization` header on those, so the request arrives unauthenticated.
 
-The dashboard reads from the same API when a token is configured: `/api/records` calls `GET /api/records?rep=<repo>` on the cloud server and serves those records instead of `.hashtrack`. If the request fails it falls back to the local log, so a network outage never hides data. The endpoint contract is in [docs/cloud-api.md](docs/cloud-api.md).
+When a token is configured, the status total comes from `GET /api/project?rep=<repo>`: the cloud's token and cost totals for the project, including other machines and, for a claimed repository, every contributor. The endpoint returns aggregates only — no records, tools, skills or session detail. If the request fails the extension falls back to the local total, so a network outage never hides data. The endpoint contract is in [docs/cloud-api.md](docs/cloud-api.md).
 
 Auth flow (login, token refresh) is not implemented yet — the token is read as-is.
 
 ##### Dashboard server
 
-`/hashtrack:show` starts a small HTTP server on `127.0.0.1:4444`, reachable only from your own machine. It serves the bundled viewer and an `/api/records` endpoint that returns the records for the current repo — from the cloud when a token is configured, otherwise from `.hashtrack`. It stops when the session ends.
+`/hashtrack:show` opens the cloud project page (`<url>/repos/<name>`) when cloud sync is configured. Without a token it starts a small HTTP server on `127.0.0.1:4444`, reachable only from your own machine, which serves the bundled viewer and an `/api/records` endpoint for the current repo's local `.hashtrack` log. It stops when the session ends.
 
 ## Install (pi)
 
@@ -102,7 +102,7 @@ bun run build:opencode
 { "plugins": ["/absolute/path/to/hashtrack/apps/opencode"] }
 ```
 
-The plugin shows the current repo total (`⣏ 12K · $0.42`, the favicon as an orange braille mark in terminals) in the terminal UI and in OpenCode Desktop (which draws the favicon itself), and adds a `/hashtrack` command that opens the detailed web dashboard in your browser. Cloud sync reads `~/.config/opencode/hashtrack/config.json` (same `{ "token", "url" }` shape as pi). See [apps/opencode/README.md](apps/opencode/README.md).
+The plugin shows the current repo total (`⣏ 12K · $0.42`, the favicon as an orange braille mark in terminals) in the terminal UI and in OpenCode Desktop (which draws the favicon itself), and adds a `/hashtrack` command that opens the project in your browser — the cloud project page when a backend is configured, otherwise the local dashboard. Cloud sync reads `~/.config/opencode/hashtrack/config.json` (same `{ "token", "url" }` shape as pi). See [apps/opencode/README.md](apps/opencode/README.md).
 
 ### Claude Code
 
@@ -116,7 +116,7 @@ claude plugin marketplace add HeapSoftGmbH/hashtrack
 claude plugin install hashtrack@hashtrack
 ```
 
-The plugin records usage from hooks and reads token counts from the session transcript. Claude Code transcripts carry no cost, so the plugin prices tokens from a built-in table of Anthropic API rates. Subagents get their own records. It also shows the repo total in the prompt footer, which opens a details pane. Hooks run `node`, so Node.js 18 or newer must be on `PATH`; without it the footer says so instead of showing a total. Cloud sync reads `~/.claude/hashtrack/config.json` (same `{ "token", "url" }` shape as pi). See [apps/claude/README.md](apps/claude/README.md).
+The plugin records usage from hooks and reads token counts from the session transcript. Claude Code transcripts carry no cost, so the plugin prices tokens from a built-in table of Anthropic API rates. Subagents get their own records. It also shows the repo total in the prompt footer, which opens a details pane; with cloud sync configured, the footer total comes from the cloud project summary. Hooks run `node`, so Node.js 18 or newer must be on `PATH`; without it the footer says so instead of showing a total. Cloud sync reads `~/.claude/hashtrack/config.json` (same `{ "token", "url" }` shape as pi). See [apps/claude/README.md](apps/claude/README.md).
 
 `apps/copilot` is still a placeholder for an adapter using the same core. To add one: new `apps/<harness>` package, depend on `@hashtrack/core: workspace:*`, call `Session` on the harness's turn-end events, flush on idle/shutdown. See [AGENTS.md](AGENTS.md).
 
