@@ -77,6 +77,8 @@ Opt in by creating `~/.claude/hashtrack/config.json` (respects `CLAUDE_CONFIG_DI
 
 Same shape and behavior as the [pi adapter](../../README.md#cloud-sync). The file is tightened to `chmod 600` on first read.
 
+When cloud sync is configured, the footer's repo total comes from `GET /api/project` (tokens and cost only, including other machines and contributors of a claimed repository). The session line, models and tools in the pane stay local. A failed request keeps the local total.
+
 ## Development
 
 ```bash

@@ -1,7 +1,18 @@
 import { spawn } from "node:child_process";
 import { join } from "node:path";
-import { repoRoot, repoTally } from "@hashtrack/core";
-import { type Action, type HookInput, runHook, stateDir } from "./hook";
+import {
+	readCloudProject,
+	repoIdentity,
+	repoRoot,
+	repoTally,
+} from "@hashtrack/core";
+import {
+	type Action,
+	type HookInput,
+	readCloudConfig,
+	runHook,
+	stateDir,
+} from "./hook";
 import { usageSummary } from "./summary";
 
 const ACTIONS: Action[] = ["start", "stop", "subagent-stop", "end", "sync"];
@@ -22,6 +33,13 @@ async function main(): Promise<void> {
 			repoTally(repoRoot(process.cwd()), join(stateDir(), "totals")),
 			process.argv[3],
 		);
+		// With cloud sync configured, the repo total comes from the project
+		// summary instead; the session line stays local.
+		const cloud = readCloudConfig();
+		if (cloud?.token) {
+			const remote = await readCloudProject(cloud, repoIdentity());
+			if (remote) summary.repo = { tokens: remote.tokens, cost: remote.cost };
+		}
 		process.stdout.write(JSON.stringify(summary));
 		return;
 	}
