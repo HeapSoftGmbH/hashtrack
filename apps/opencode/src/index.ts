@@ -3,6 +3,8 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import {
 	type CloudConfig,
+	cloudProjectUrl,
+	repoIdentity,
 	Session,
 	type Tool,
 	type Usage,
@@ -88,12 +90,17 @@ export default Plugin.define({
 		const cloud = readCloudConfig();
 		await ctx.rpc.register(Hashtrack, {
 			stats: async (input) =>
-				repoStats(scopeDirectory(input) ?? ctx.location.directory),
-			web: async (input) => ({
-				url: viewerUrl(scopeDirectory(input) ?? ctx.location.directory, {
-					cloud,
-				}),
-			}),
+				repoStats(scopeDirectory(input) ?? ctx.location.directory, cloud),
+			web: async (input) => {
+				const directory = scopeDirectory(input) ?? ctx.location.directory;
+				// With a backend configured, open the cloud project page; the local
+				// dashboard is the offline/without-cloud fallback.
+				return {
+					url:
+						cloudProjectUrl(cloud, repoIdentity(directory)) ??
+						viewerUrl(directory),
+				};
+			},
 		});
 
 		const instanceDirectory = normalize(ctx.location.directory);

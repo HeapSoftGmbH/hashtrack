@@ -102,6 +102,7 @@ let cwd: string;
 let prevXdg: string | undefined;
 let stream: ReturnType<typeof eventStream>;
 let cleanup: Awaited<ReturnType<typeof plugin.setup>>;
+let methods: Record<string, (input: unknown) => Promise<unknown>>;
 
 const start = async (directory = cwd) => {
 	stream = eventStream();
@@ -112,10 +113,16 @@ const start = async (directory = cwd) => {
 		},
 		event: { subscribe: stream.subscribe },
 		rpc: {
-			register: async () => ({
-				events: { emit: async () => {} },
-				dispose: async () => {},
-			}),
+			register: async (
+				_definition: unknown,
+				registered: Record<string, (input: unknown) => Promise<unknown>>,
+			) => {
+				methods = registered;
+				return {
+					events: { emit: async () => {} },
+					dispose: async () => {},
+				};
+			},
 		},
 	} as never);
 };
@@ -617,6 +624,24 @@ describe("opencode adapter", () => {
 		// an uploaded record is archived, so usage.jsonl is empty
 		expect(record(cwd)).toHaveLength(0);
 		expect(record(cwd, "synced.jsonl")).toHaveLength(1);
+	});
+
+	test("opens the cloud project page when cloud is configured", async () => {
+		const dir = join(cwd, "xdg", "opencode", "hashtrack");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(
+			join(dir, "config.json"),
+			JSON.stringify({ token: "tok", url: "https://api.example.com" }),
+		);
+
+		await start();
+
+		const result = (await methods.web?.({ directory: cwd })) as
+			| { url: string }
+			| undefined;
+		expect(result?.url).toBe(
+			`https://api.example.com/repos/${encodeURIComponent(cwd)}`,
+		);
 	});
 
 	test("records land in the plugin's location, not process.cwd()", async () => {

@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { join, sep } from "node:path";
-import { type CloudConfig, resolveRepoRecords } from "@hashtrack/core";
+import { readRepoRecords } from "@hashtrack/core";
 import type { Server } from "bun";
 
 const PORT = 4447;
@@ -11,8 +11,6 @@ const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost"]);
 export interface ViewerOptions {
 	/** Dashboard build to serve; tests and bundles can resolve it themselves. */
 	webDir?: string;
-	/** Cloud config from the adapter; when set, records come from the server. */
-	cloud?: CloudConfig;
 }
 
 interface Viewer {
@@ -20,7 +18,6 @@ interface Viewer {
 	url: string;
 	directory: string;
 	webDir: string;
-	cloud?: CloudConfig;
 }
 
 let viewer: Viewer | undefined;
@@ -46,13 +43,7 @@ function handler(webDir: string) {
 		if (url.pathname === "/api/records") {
 			const directory = url.searchParams.get("dir") ?? viewer?.directory;
 			try {
-				const { records, source } = await resolveRepoRecords({
-					cwd: directory ?? undefined,
-					cloud: viewer?.cloud,
-				});
-				return Response.json(records, {
-					headers: { "x-hashtrack-source": source },
-				});
+				return Response.json(readRepoRecords(directory ?? undefined));
 			} catch {
 				return Response.json([]);
 			}
@@ -75,19 +66,17 @@ function handler(webDir: string) {
 }
 
 /**
- * Serve the dashboard for a repository, starting the viewer on first use.
- * One local server is shared by every repository; `/api/records?dir=` picks the repo.
- * `options.webDir` is for tests and bundles that resolve the build themselves;
- * `options.cloud` makes `/api/records` read from the hashtrack server.
+ * Serve the local dashboard for a repository, starting the viewer on first use.
+ * One local server is shared by every repository; `/api/records?dir=` picks the
+ * repo. `options.webDir` is for tests and bundles that resolve the build
+ * themselves.
  */
 export function ensureViewer(
 	directory: string,
 	options: ViewerOptions = {},
 ): Viewer {
-	const cloud = options.cloud;
 	if (viewer) {
 		viewer.directory = directory;
-		viewer.cloud = cloud ?? viewer.cloud;
 		return viewer;
 	}
 
@@ -119,7 +108,6 @@ export function ensureViewer(
 		url: server.url.origin,
 		directory,
 		webDir: resolvedWebDir,
-		cloud,
 	};
 	return viewer;
 }

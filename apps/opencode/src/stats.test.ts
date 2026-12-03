@@ -49,8 +49,8 @@ afterEach(() => {
 });
 
 describe("repoStats", () => {
-	test("empty repo has zero totals", () => {
-		expect(repoStats(repo())).toEqual({
+	test("empty repo has zero totals", async () => {
+		expect(await repoStats(repo())).toEqual({
 			tokens: 0,
 			cost: 0,
 			sessions: 0,
@@ -59,22 +59,22 @@ describe("repoStats", () => {
 		});
 	});
 
-	test("caches totals until a file changes", () => {
+	test("caches totals until a file changes", async () => {
 		const dir = repo({
 			"usage.jsonl": [record("ses-1", [{ tok: 1, cst: 0.01 }])],
 		});
 
-		const first = repoStats(dir);
-		expect(repoStats(dir)).toBe(first);
+		const first = await repoStats(dir);
+		expect(await repoStats(dir)).toBe(first);
 
 		writeFileSync(
 			join(dir, ".hashtrack", "usage.jsonl"),
 			`${record("ses-1", [{ tok: 12_345, cst: 0.02 }])}\n`,
 		);
-		expect(repoStats(dir).tokens).toBe(12_345);
+		expect((await repoStats(dir)).tokens).toBe(12_345);
 	});
 
-	test("sums tokens and cost across pending and synced records", () => {
+	test("sums tokens and cost across pending and synced records", async () => {
 		const dir = repo({
 			"usage.jsonl": [
 				record("ses-1", [
@@ -88,7 +88,7 @@ describe("repoStats", () => {
 			],
 		});
 
-		const stats = repoStats(dir);
+		const stats = await repoStats(dir);
 		expect(stats).toMatchObject({
 			tokens: 185,
 			// one session appears in both files: deduped by id
@@ -99,7 +99,7 @@ describe("repoStats", () => {
 		expect(stats.cost).toBeCloseTo(0.18, 10);
 	});
 
-	test("malformed lines and missing usage are skipped", () => {
+	test("malformed lines and missing usage are skipped", async () => {
 		const dir = repo({
 			"usage.jsonl": [
 				"{ not json",
@@ -108,10 +108,43 @@ describe("repoStats", () => {
 			],
 		});
 
-		expect(() => repoStats(dir)).not.toThrow();
-		const stats = repoStats(dir);
-		expect(stats.sessions).toBe(2);
-		expect(stats.turns).toBe(0);
-		expect(stats.tokens).toBe(0);
+		expect(await repoStats(dir)).toMatchObject({
+			sessions: 2,
+			turns: 0,
+			tokens: 0,
+		});
+	});
+
+	test("prefers cloud totals and falls back to local ones", async () => {
+		const dir = repo({
+			"usage.jsonl": [record("ses-1", [{ tok: 100, cst: 0.1 }])],
+		});
+		const originalFetch = globalThis.fetch;
+		const calls: string[] = [];
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			calls.push(String(input));
+			return Response.json({ tokens: 900, cost: 0.9 });
+		}) as unknown as typeof fetch;
+
+		try {
+			const stats = await repoStats(dir, {
+				url: "https://api.example.com",
+				token: "tok",
+			});
+			expect(stats).toMatchObject({ tokens: 900, sessions: 1, turns: 1 });
+			expect(stats.cost).toBeCloseTo(0.9, 10);
+			expect(calls[0]).toContain("/api/project?rep=");
+
+			globalThis.fetch = (async () =>
+				new Response("nope", { status: 500 })) as unknown as typeof fetch;
+			const local = await repoStats(dir, {
+				url: "https://api.example.com",
+				token: "tok",
+			});
+			expect(local.tokens).toBe(100);
+			expect(local.cost).toBeCloseTo(0.1, 10);
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
 	});
 });
