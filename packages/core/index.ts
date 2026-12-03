@@ -107,6 +107,19 @@ export function repoIdentity(cwd?: string): string {
 	return git(cwd, "git config --get remote.origin.url") || repoRoot(cwd);
 }
 
+/**
+ * Project name the cloud dashboard uses in `/repos/<name>`: the remote URL
+ * without its host or `.git` suffix. Mirrors `getRepoName()` in the cloud
+ * app, so an extension opens the same page the dashboard links to.
+ */
+export function repoName(identity: string): string {
+	const name = (identity ?? "")
+		.replace(/^[^/]+@[^:]+:/, "") // git@github.com:owner/repo
+		.replace(/^https?:\/\/[^/]+\//, "") // https://github.com/owner/repo
+		.replace(/\.git$/, "");
+	return name || "local repository";
+}
+
 function rawLines(path: string): string[] {
 	try {
 		return readFileSync(path, "utf8").split("\n");
@@ -541,79 +554,64 @@ export function repoTally(root: string, cacheDir?: string): UsageTally {
 	return tally;
 }
 
-export interface RecordsResult {
-	records: AgentTurnRecord[];
-	source: "cloud" | "local";
+/** Totals a project shows in the extensions; no records, tools or skill detail. */
+export interface ProjectTotals {
+	tokens: number;
+	cost: number;
 }
 
-export interface CloudRecordsQuery {
-	rep: string; // repository identity, as stored in AgentTurnRecord.rep
-	since?: string; // ISO timestamp; inclusive lower bound
-	until?: string; // ISO timestamp; inclusive upper bound
+/** The API base, defaulting like `Session` does when the config only holds a token. */
+function cloudBaseUrl(url: string | undefined): string {
+	return (url || DEFAULT_CLOUD_URL).replace(/\/$/, "");
 }
 
 /**
- * Pull one repository's records from the hashtrack cloud API.
+ * Read a project's token and cost totals from the hashtrack cloud API.
  *
- * Returns `undefined` when cloud sync is not configured or the request fails,
- * so callers can fall back to the local log. An empty array is a valid answer:
- * the token works, the repository simply has no records on the server.
+ * The endpoint deliberately returns aggregates only: the extension badge needs
+ * the project totals, never the records behind them. `undefined` means the
+ * cloud is not configured, unreachable, or answered with an unknown shape, so
+ * callers fall back to their local tally.
  */
-export async function readCloudRecords(
+export async function readCloudProject(
 	cloud: CloudConfig | undefined,
-	{ rep, since, until }: CloudRecordsQuery,
-): Promise<AgentTurnRecord[] | undefined> {
+	rep: string,
+): Promise<ProjectTotals | undefined> {
 	const { token, url } = cloud ?? {};
-	if (!token || !url || !rep) return undefined;
-
-	const params = new URLSearchParams({ rep });
-	if (since) params.set("since", since);
-	if (until) params.set("until", until);
+	if (!token || !rep) return undefined;
 
 	try {
-		const response = await fetch(
-			`${url.replace(/\/$/, "")}/api/records?${params}`,
-			{
-				headers: { authorization: `Bearer ${token}` },
-				signal: AbortSignal.timeout(4_000),
-			},
-		);
+		const params = new URLSearchParams({ rep });
+		const response = await fetch(`${cloudBaseUrl(url)}/api/project?${params}`, {
+			headers: { authorization: `Bearer ${token}` },
+			signal: AbortSignal.timeout(4_000),
+		});
 		if (!response.ok) return undefined;
 
-		const body = (await response.json()) as { records?: unknown };
-		return Array.isArray(body?.records)
-			? (body.records as AgentTurnRecord[])
-			: undefined;
+		const body = (await response.json()) as {
+			tokens?: unknown;
+			cost?: unknown;
+		};
+		if (typeof body?.tokens !== "number" || typeof body?.cost !== "number") {
+			return undefined;
+		}
+		return { tokens: body.tokens, cost: body.cost };
 	} catch {
-		// best-effort: a reader without a connection still shows the local log
+		// best-effort: a badge without a connection keeps its local total
 		return undefined;
 	}
 }
 
 /**
- * Records for a repository, preferring the cloud when a token is configured.
- * Falls back to `.hashtrack` when the cloud is not configured or unreachable.
+ * The cloud project page for a repository, or `undefined` without cloud
+ * config. Opening it replaces the local viewer in the extensions.
  */
-export async function resolveRepoRecords({
-	cwd,
-	cloud,
-	since,
-	until,
-}: {
-	cwd?: string;
-	cloud?: CloudConfig;
-	since?: string;
-	until?: string;
-} = {}): Promise<RecordsResult> {
-	if (!cloud?.token) return { records: readRepoRecords(cwd), source: "local" };
-
-	const remote = await readCloudRecords(cloud, {
-		rep: repoIdentity(cwd),
-		since,
-		until,
-	});
-	if (remote) return { records: remote, source: "cloud" };
-	return { records: readRepoRecords(cwd), source: "local" };
+export function cloudProjectUrl(
+	cloud: CloudConfig | undefined,
+	rep: string,
+): string | undefined {
+	if (!cloud?.token) return undefined;
+	return `${cloudBaseUrl(cloud.url)}/repos/${encodeURIComponent(repoName(rep))}`;
 }
 
 export class Session {

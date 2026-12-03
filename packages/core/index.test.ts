@@ -12,11 +12,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	type AgentTurnRecord,
-	readCloudRecords,
+	cloudProjectUrl,
+	readCloudProject,
 	readRepoRecords,
 	repoIdentity,
+	repoName,
 	repoRoot,
-	resolveRepoRecords,
 	Session,
 	type Usage,
 } from "./index";
@@ -213,7 +214,23 @@ describe("addTurn + flush", () => {
 	});
 });
 
-describe("cloud read", () => {
+describe("repo name", () => {
+	test("repoIdentity falls back to the working directory", () => {
+		expect(repoIdentity(cwd)).toBe(cwd);
+	});
+
+	test("strips the remote host and .git", () => {
+		expect(repoName("https://github.com/HeapSoftGmbH/hashtrack.git")).toBe(
+			"HeapSoftGmbH/hashtrack",
+		);
+		expect(repoName("git@github.com:HeapSoftGmbH/hashtrack.git")).toBe(
+			"HeapSoftGmbH/hashtrack",
+		);
+		expect(repoName("")).toBe("local repository");
+	});
+});
+
+describe("cloud project totals", () => {
 	const originalFetch = globalThis.fetch;
 	let calls: { url: string; init?: RequestInit }[] = [];
 
@@ -225,11 +242,6 @@ describe("cloud read", () => {
 		globalThis.fetch = originalFetch;
 	});
 
-	const remote = (sid: string): AgentTurnRecord => ({
-		...rec(sid),
-		rep: "https://github.com/example/repo",
-	});
-
 	const respond = (body: unknown, status = 200) => {
 		globalThis.fetch = ((url: string, init?: RequestInit) => {
 			calls.push({ url, init });
@@ -237,98 +249,69 @@ describe("cloud read", () => {
 		}) as unknown as typeof fetch;
 	};
 
-	test("repoIdentity falls back to the working directory", () => {
-		expect(repoIdentity(cwd)).toBe(cwd);
-	});
-
 	test("no token: no request", async () => {
 		globalThis.fetch = (() => {
 			throw new Error("should not fetch");
 		}) as unknown as typeof fetch;
 
 		expect(
-			await readCloudRecords(
+			await readCloudProject(
 				{ url: "https://api.example.com" },
-				{ rep: "repo" },
+				"https://github.com/example/repo",
 			),
 		).toBeUndefined();
 		expect(calls).toHaveLength(0);
 	});
 
-	test("pulls records for one repo, with bearer auth and a range", async () => {
-		respond({ records: [remote("one")] });
+	test("reads tokens and cost for one repo, with bearer auth", async () => {
+		respond({ tokens: 1234, cost: 0.56 });
 
-		const records = await readCloudRecords(
+		const totals = await readCloudProject(
 			{ url: "https://api.example.com/", token: "tok" },
-			{
-				rep: "https://github.com/example/repo",
-				since: "2026-01-01T00:00:00.000Z",
-				until: "2026-02-01T00:00:00.000Z",
-			},
+			"https://github.com/example/repo",
 		);
 
-		expect(records?.map((r) => r.sid)).toEqual(["one"]);
-		expect(calls[0]?.url).toContain("https://api.example.com/api/records?");
+		expect(totals).toEqual({ tokens: 1234, cost: 0.56 });
+		expect(calls[0]?.url).toContain("https://api.example.com/api/project?");
 		expect(calls[0]?.url).toContain(
 			"rep=https%3A%2F%2Fgithub.com%2Fexample%2Frepo",
 		);
-		expect(calls[0]?.url).toContain("since=2026-01-01T00%3A00%3A00.000Z");
-		expect(calls[0]?.url).toContain("until=2026-02-01T00%3A00%3A00.000Z");
 		const headers = calls[0]?.init?.headers as Record<string, string>;
 		expect(headers.authorization).toBe("Bearer tok");
 		expect(calls[0]?.init?.signal).toBeInstanceOf(AbortSignal);
 	});
 
-	test("uses the cloud even when it has no records, instead of local ones", async () => {
-		mkdirSync(join(cwd, ".hashtrack"), { recursive: true });
-		writeFileSync(hashtrackFile(), `${JSON.stringify(rec("local"))}\n`);
-		respond({ records: [] });
+	test("defaults the base URL when the config only holds a token", async () => {
+		respond({ tokens: 1, cost: 0 });
 
-		const result = await resolveRepoRecords({
-			cwd,
-			cloud: { url: "https://api.example.com", token: "tok" },
-		});
+		await readCloudProject({ token: "tok" }, "me/app");
 
-		expect(result.source).toBe("cloud");
-		expect(result.records).toEqual([]);
+		expect(
+			calls[0]?.url.startsWith("https://www.hashtrack.ai/api/project?"),
+		).toBe(true);
 	});
 
-	test("falls back to local records when the request fails", async () => {
-		mkdirSync(join(cwd, ".hashtrack"), { recursive: true });
-		writeFileSync(hashtrackFile(), `${JSON.stringify(rec("local"))}\n`);
+	test("returns undefined on a failed or malformed response", async () => {
 		respond({ error: "nope" }, 500);
+		expect(await readCloudProject({ token: "tok" }, "repo")).toBeUndefined();
 
-		const result = await resolveRepoRecords({
-			cwd,
-			cloud: { url: "https://api.example.com", token: "tok" },
-		});
+		respond({ tokens: "nope", cost: 0 });
+		expect(await readCloudProject({ token: "tok" }, "repo")).toBeUndefined();
 
-		expect(result.source).toBe("local");
-		expect(result.records.map((r) => r.sid)).toEqual(["local"]);
+		respond({ tokens: 1 });
+		expect(await readCloudProject({ token: "tok" }, "repo")).toBeUndefined();
 	});
 
-	test("falls back to local records on a malformed response", async () => {
-		mkdirSync(join(cwd, ".hashtrack"), { recursive: true });
-		writeFileSync(hashtrackFile(), `${JSON.stringify(rec("local"))}\n`);
-		respond({ records: "nope" });
-
-		const result = await resolveRepoRecords({
-			cwd,
-			cloud: { url: "https://api.example.com", token: "tok" },
-		});
-
-		expect(result.source).toBe("local");
-		expect(result.records.map((r) => r.sid)).toEqual(["local"]);
-	});
-
-	test("no cloud config: reads local records", async () => {
-		mkdirSync(join(cwd, ".hashtrack"), { recursive: true });
-		writeFileSync(hashtrackFile(), `${JSON.stringify(rec("local"))}\n`);
-
-		const result = await resolveRepoRecords({ cwd });
-
-		expect(result.source).toBe("local");
-		expect(result.records.map((r) => r.sid)).toEqual(["local"]);
+	test("cloudProjectUrl points at the cloud project page", () => {
+		expect(
+			cloudProjectUrl(
+				{ url: "https://api.example.com/", token: "tok" },
+				"git@github.com:HeapSoftGmbH/hashtrack.git",
+			),
+		).toBe("https://api.example.com/repos/HeapSoftGmbH%2Fhashtrack");
+		expect(
+			cloudProjectUrl({ url: "https://api.example.com" }, "me/app"),
+		).toBeUndefined();
 	});
 });
 
