@@ -261,7 +261,12 @@ describe("pi adapter", () => {
 			await emit("agent_start", {});
 			await emit("turn_end", {});
 			await emit("agent_settled");
-			expect(calls).toEqual(["https://api.example.com/api/ingest"]);
+			expect(calls.filter((url) => url.endsWith("/api/ingest"))).toEqual([
+				"https://api.example.com/api/ingest",
+			]);
+			expect(calls.filter((url) => url.includes("/api/project?"))).toHaveLength(
+				2,
+			);
 		} finally {
 			globalThis.fetch = originalFetch;
 			cleanup();
@@ -276,11 +281,15 @@ describe("pi adapter", () => {
 			"config.json",
 		);
 		chmodSync(file, 0o644); // start world-readable, as a plain create would
+		const originalFetch = globalThis.fetch;
+		globalThis.fetch = (async () =>
+			new Response("{}")) as unknown as typeof fetch;
 		try {
 			const { emit } = setup();
 			await emit("session_start", { reason: "user" });
 			expect(statSync(file).mode & 0o777).toBe(0o600);
 		} finally {
+			globalThis.fetch = originalFetch;
 			cleanup();
 		}
 	});
@@ -299,7 +308,46 @@ describe("pi adapter", () => {
 			await emit("agent_start", {});
 			await emit("turn_end", {});
 			await emit("agent_settled");
-			expect(calls).toEqual(["https://www.hashtrack.ai/api/ingest"]);
+			expect(calls.filter((url) => url.endsWith("/api/ingest"))).toEqual([
+				"https://www.hashtrack.ai/api/ingest",
+			]);
+			expect(calls.filter((url) => url.includes("/api/project?"))).toHaveLength(
+				2,
+			);
+		} finally {
+			globalThis.fetch = originalFetch;
+			cleanup();
+		}
+	});
+
+	test("cloud totals replace the footer total, plus the current run", async () => {
+		const cleanup = cloudConfig({
+			url: "https://api.example.com",
+			token: "t",
+		});
+		const originalFetch = globalThis.fetch;
+		globalThis.fetch = (async (url: string | URL | Request) =>
+			String(url).includes("/api/project?")
+				? Response.json({ tokens: 900, cost: 0.9 })
+				: new Response("{}")) as unknown as typeof fetch;
+		try {
+			const { status, emit } = setup();
+			await emit("session_start", { reason: "user" });
+			expect(status.at(-1)).toBe(`hashtrack:${hashtrackMark} 900 · $0.90`);
+
+			await emit("agent_start", {});
+			await emit("turn_end", {
+				message: {
+					role: "assistant",
+					usage: { totalTokens: 100, cost: { total: 0.1 } },
+				},
+			});
+			// not uploaded yet: the current run is added on top of the cloud total
+			expect(status.at(-1)).toBe(`hashtrack:${hashtrackMark} 1K · $1.00`);
+
+			await emit("agent_settled");
+			// flushed, uploaded, and re-read from the cloud
+			expect(status.at(-1)).toBe(`hashtrack:${hashtrackMark} 900 · $0.90`);
 		} finally {
 			globalThis.fetch = originalFetch;
 			cleanup();
@@ -318,10 +366,10 @@ describe("pi adapter", () => {
 		);
 		const bodies: string[] = [];
 		const originalFetch = globalThis.fetch;
-		globalThis.fetch = ((_url: string, init?: RequestInit) => {
-			bodies.push(String(init?.body));
+		globalThis.fetch = ((url: string, init?: RequestInit) => {
+			if (String(url).endsWith("/api/ingest")) bodies.push(String(init?.body));
 			return Promise.resolve(new Response("{}"));
-		}) as typeof fetch;
+		}) as unknown as typeof fetch;
 		try {
 			const { emit } = setup();
 			await emit("session_start", { reason: "user" });

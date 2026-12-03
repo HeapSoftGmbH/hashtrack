@@ -11,7 +11,10 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {
 	type CloudConfig,
-	resolveRepoRecords,
+	cloudProjectUrl,
+	readCloudProject,
+	readRepoRecords,
+	repoIdentity,
 	Session,
 	type Tool,
 	type Usage,
@@ -59,6 +62,10 @@ export default function main(pi: ExtensionAPI) {
 	let server: Server | undefined;
 	let piVersion: string | undefined;
 	let cloud: CloudConfig | undefined;
+	// Cloud project totals, plus the current run's not-yet-flushed share
+	let cloudTotals: { tokens: number; cost: number } | undefined;
+	let runTokens = 0;
+	let runCost = 0;
 
 	function harnessVersion(): string {
 		if (!piVersion) {
@@ -95,15 +102,28 @@ export default function main(pi: ExtensionAPI) {
 		};
 	}
 
+	/** Fetch the cloud totals when configured; a failure keeps the local total. */
+	async function refreshCloud(): Promise<void> {
+		cloudTotals = cloud?.token
+			? await readCloudProject(cloud, repoIdentity())
+			: undefined;
+	}
+
 	function renderStatus(): void {
 		const { theme } = ctx.ui;
 		const mark = theme.style(hashtrackMark, {
 			// the favicon orange, as a pi-tui rgb Color
 			fg: { kind: "rgb", ...hashtrackColorRgb },
 		});
+		// The cloud total covers every synced machine/contributor; the current
+		// run is not uploaded until settle, so add it while it is in flight.
+		const tokens = cloudTotals
+			? cloudTotals.tokens + runTokens
+			: session.totalTokens;
+		const cost = cloudTotals ? cloudTotals.cost + runCost : session.totalCost;
 		const totals = theme.fg(
 			"dim",
-			`${compactNumberFormatter.format(session.totalTokens)} · ${dollarNumberFormatter.format(session.totalCost)}`,
+			`${compactNumberFormatter.format(tokens)} · ${dollarNumberFormatter.format(cost)}`,
 		);
 		ctx.ui.setStatus("hashtrack", `${mark} ${totals}`);
 	}
@@ -118,8 +138,13 @@ export default function main(pi: ExtensionAPI) {
 			cloud,
 		});
 		session.addMetadata({ start_reason: event.reason });
+		cloudTotals = undefined;
+		runTokens = 0;
+		runCost = 0;
 		renderStatus();
 		await session.syncPending();
+		await refreshCloud();
+		renderStatus();
 	});
 
 	pi.on("input", (event) => {
@@ -149,6 +174,8 @@ export default function main(pi: ExtensionAPI) {
 			model = `${mdl.provider}/${mdl.name}`;
 		}
 
+		runTokens = 0;
+		runCost = 0;
 		session.startAgent({ dateTimeISOString: new Date().toISOString(), model });
 	});
 
@@ -168,42 +195,58 @@ export default function main(pi: ExtensionAPI) {
 
 		const usages = [toUsage(assistantMsg?.usage), ...tools.map((t) => t.usage)];
 
-		session.addTurn({
-			index: event.turnIndex,
-			tools,
-			totalUsage: usages.reduce(
-				(acc, u) => ({
-					in: acc.in + u.in,
-					out: acc.out + u.out,
-					cw: acc.cw + u.cw,
-					cr: acc.cr + u.cr,
-					tok: acc.tok + u.tok,
-					reason: acc.reason + u.reason,
-					cst: acc.cst + u.cst,
-				}),
-				{
-					in: 0,
-					out: 0,
-					cw: 0,
-					cr: 0,
-					tok: 0,
-					reason: 0,
-					cst: 0,
-				} satisfies Usage,
-			),
-		});
+		const totalUsage = usages.reduce(
+			(acc, u) => ({
+				in: acc.in + u.in,
+				out: acc.out + u.out,
+				cw: acc.cw + u.cw,
+				cr: acc.cr + u.cr,
+				tok: acc.tok + u.tok,
+				reason: acc.reason + u.reason,
+				cst: acc.cst + u.cst,
+			}),
+			{
+				in: 0,
+				out: 0,
+				cw: 0,
+				cr: 0,
+				tok: 0,
+				reason: 0,
+				cst: 0,
+			} satisfies Usage,
+		);
+
+		session.addTurn({ index: event.turnIndex, tools, totalUsage });
+		runTokens += totalUsage.tok;
+		runCost += totalUsage.cst;
 
 		renderStatus();
 	});
 
 	pi.on("agent_settled", async () => {
 		await session.flush();
+		// the flush uploads the run, so the cloud total now includes it
+		await refreshCloud();
+		runTokens = 0;
+		runCost = 0;
 		renderStatus();
 	});
 
 	pi.registerCommand("hashtrack:show", {
 		description: "Show detailed usage data for this project",
 		handler: async (_args, c) => {
+			// With a backend configured, open the cloud project page; the local
+			// dashboard is the offline/without-cloud fallback.
+			const cloudUrl = cloudProjectUrl(cloud, repoIdentity());
+			if (cloudUrl) {
+				if (process.platform === "darwin") {
+					spawn("open", [cloudUrl], { stdio: "ignore" });
+				} else {
+					c.ui.notify(`hashtrack: ${cloudUrl}`, "info");
+				}
+				return;
+			}
+
 			const base = dirname(fileURLToPath(import.meta.url));
 			const candidates = [
 				join(base, "local-web"),
@@ -236,12 +279,8 @@ export default function main(pi: ExtensionAPI) {
 						const { pathname } = new URL(req.url ?? "/", "http://localhost");
 						if (pathname === "/api/records") {
 							try {
-								const { records, source } = await resolveRepoRecords({ cloud });
-								res.writeHead(200, {
-									"content-type": MIME[".json"],
-									"x-hashtrack-source": source,
-								});
-								res.end(JSON.stringify(records));
+								res.writeHead(200, { "content-type": MIME[".json"] });
+								res.end(JSON.stringify(readRepoRecords()));
 							} catch {
 								res.writeHead(500, { "content-type": MIME[".json"] });
 								res.end(JSON.stringify({ error: "records unavailable" }));
