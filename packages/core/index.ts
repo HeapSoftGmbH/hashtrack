@@ -14,6 +14,9 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { type CloudConfig, cloudBaseUrl, DEFAULT_CLOUD_URL } from "./auth";
+
+export * from "./auth";
 
 export interface Usage {
 	in: number; // Input Token
@@ -35,13 +38,6 @@ interface Turn {
 	ti: number; // Turn Index
 	tools: Array<Tool>; // Tool Calls
 	totalUsage: Usage; // Total Usage
-}
-
-export const DEFAULT_CLOUD_URL = "https://www.hashtrack.ai";
-
-export interface CloudConfig {
-	url?: string; // API base URL; defaults to DEFAULT_CLOUD_URL
-	token?: string; // Bearer token; auth flow added by the caller
 }
 
 export interface AgentTurnRecord {
@@ -560,11 +556,6 @@ export interface ProjectTotals {
 	cost: number;
 }
 
-/** The API base, defaulting like `Session` does when the config only holds a token. */
-function cloudBaseUrl(url: string | undefined): string {
-	return (url || DEFAULT_CLOUD_URL).replace(/\/$/, "");
-}
-
 /**
  * Read a project's token and cost totals from the hashtrack cloud API.
  *
@@ -631,9 +622,7 @@ export class Session {
 	private readonly rep: string;
 	private readonly branch: string;
 	private readonly user: { name: string; email: string };
-	private readonly cloud?: CloudConfig = {
-		url: DEFAULT_CLOUD_URL,
-	};
+	private cloud: CloudConfig = { url: DEFAULT_CLOUD_URL };
 	private readonly cwd?: string;
 
 	constructor({
@@ -652,7 +641,7 @@ export class Session {
 		this.sessionId = sessionId;
 		this.harness = harness;
 		this.harnessVersion = harnessVersion;
-		this.cloud = { ...this.cloud, ...cloud };
+		this.setCloud(cloud);
 		this.cwd = cwd;
 
 		const root = this.gitRoot();
@@ -684,6 +673,11 @@ export class Session {
 	private gitUser(): { name: string; email: string } {
 		const get = (key: string): string => this.git(`git config --get ${key}`);
 		return { name: get("user.name"), email: get("user.email") };
+	}
+
+	/** Swap the cloud config, e.g. after login or logout; `undefined` stops uploads. */
+	public setCloud(cloud: CloudConfig | undefined): void {
+		this.cloud = { ...cloud, url: cloud?.url || DEFAULT_CLOUD_URL };
 	}
 
 	public readRecords(): AgentTurnRecord[] {
@@ -791,7 +785,7 @@ export class Session {
 	}
 
 	private async ingest(records: AgentTurnRecord[]): Promise<boolean> {
-		const { token, url } = this.cloud ?? {};
+		const { token, url } = this.cloud;
 		if (!token || !url || records.length === 0) return false;
 
 		try {
