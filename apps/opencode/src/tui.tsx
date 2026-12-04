@@ -4,7 +4,13 @@ import { hashtrackColor, hashtrackMark } from "@hashtrack/lib";
 import { Plugin } from "@opencode/plugin/tui";
 import { hashtrackText } from "./format";
 import { watchTurns } from "./refresh";
-import { Hashtrack, type StatsResult } from "./rpc";
+import {
+	Hashtrack,
+	type LoginEvent,
+	type LoginResult,
+	type LogoutResult,
+	type StatsResult,
+} from "./rpc";
 import { openInBrowser } from "./web";
 
 // OpenTUI's span renders a text node that takes `fg`, but its props type omits it
@@ -36,6 +42,30 @@ export default Plugin.define({
 		await refresh();
 
 		const stopTurns = watchTurns(context.data, () => void refresh());
+
+		// the code of the login this TUI started; the server reports every login
+		let pendingLogin: string | undefined;
+		const stopLogin = context.client
+			.rpc(Hashtrack)
+			.events.on("login", async (event) => {
+				const data = event.data as unknown as LoginEvent;
+				if (data.userCode !== pendingLogin) return;
+				pendingLogin = undefined;
+				if (data.status === "connected") {
+					context.ui.toast.show({
+						title: "Hashtrack",
+						message: "Logged in. Usage now syncs to the cloud.",
+						variant: "success",
+					});
+					await refresh();
+				} else {
+					context.ui.toast.show({
+						title: "Hashtrack",
+						message: `Login failed: ${data.message ?? "unknown error"}`,
+						variant: "error",
+					});
+				}
+			});
 
 		const slots = [
 			context.ui.slot({
@@ -89,10 +119,75 @@ export default Plugin.define({
 						}
 					},
 				},
+				{
+					id: "hashtrack.login",
+					title: "Hashtrack: log in",
+					description:
+						"Connect to your hashtrack cloud account (sign up if you have none) to sync usage",
+					group: "Hashtrack",
+					palette: true,
+					slash: { name: "hashtrack-login" },
+					run: async () => {
+						try {
+							const result = (await context.client
+								.rpc(Hashtrack)
+								.login({})) as LoginResult;
+							pendingLogin = result.userCode;
+							openInBrowser(result.verificationUrl);
+							context.ui.toast.show({
+								title: "Hashtrack",
+								message: `Confirm code ${result.userCode} in your browser: ${result.verificationUrl}`,
+								variant: "info",
+								duration: 60_000,
+							});
+						} catch (error) {
+							context.ui.toast.show({
+								title: "Hashtrack",
+								message: `Could not start the login: ${String(error)}`,
+								variant: "error",
+							});
+						}
+					},
+				},
+				{
+					id: "hashtrack.logout",
+					title: "Hashtrack: log out",
+					description:
+						"Stop syncing to the cloud and revoke this machine's token",
+					group: "Hashtrack",
+					palette: true,
+					slash: { name: "hashtrack-logout" },
+					run: async () => {
+						try {
+							pendingLogin = undefined;
+							const result = (await context.client
+								.rpc(Hashtrack)
+								.logout({})) as LogoutResult;
+							context.ui.toast.show({
+								title: "Hashtrack",
+								message: !result.loggedIn
+									? "Not logged in."
+									: result.revoked
+										? "Logged out."
+										: "Logged out here, but the cloud was unreachable. Revoke the token on the tokens page.",
+								variant:
+									result.loggedIn && !result.revoked ? "warning" : "success",
+							});
+							await refresh();
+						} catch (error) {
+							context.ui.toast.show({
+								title: "Hashtrack",
+								message: `Could not log out: ${String(error)}`,
+								variant: "error",
+							});
+						}
+					},
+				},
 			],
 		}));
 
 		return () => {
+			stopLogin();
 			stopTurns();
 			for (const dispose of slots) dispose();
 		};

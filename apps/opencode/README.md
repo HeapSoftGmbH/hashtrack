@@ -43,13 +43,17 @@ The mark is the hashtrack favicon drawn as braille in the favicon orange (`#bb4d
 
 ## Dashboard
 
-Run `/hashtrack` (also in the command palette as **Hashtrack: open dashboard**) to open the current repository in your browser. When cloud sync is configured (`~/.config/opencode/hashtrack/config.json`) that is the cloud project page, `<url>/repos/<name>`; no local server is started. Without a token it starts the bundled local viewer on `127.0.0.1:4447` (an ephemeral port if 4447 is taken), which serves the built `packages/local-web` app and exposes `/api/records?dir=<repo>` for the SPA. See the [cloud API contract](../../docs/cloud-api.md).
+Run `/hashtrack` (also in the command palette as **Hashtrack: open dashboard**) to open the current repository in your browser. When cloud sync is configured (see below) that is the cloud project page, `<url>/repos/<name>`; no local server is started. Without a token it starts the bundled local viewer on `127.0.0.1:4447` (an ephemeral port if 4447 is taken), which serves the built `packages/local-web` app and exposes `/api/records?dir=<repo>` for the SPA. See the [cloud API contract](../../docs/cloud-api.md).
 
 The local viewer is started by the server part on first use and stopped when the plugin unloads. It needs the dashboard build:
 
 ```bash
 bun run build:web   # builds packages/local-web into apps/opencode/web
 ```
+
+## Cloud login
+
+Run `/hashtrack-login` (palette: **Hashtrack: log in**) in the TUI or in Desktop. The server part creates a login code and waits for it in the background. The UI opens the authorize page, where you sign in or sign up and confirm the code. Once you are done, the server emits the `login` RPC event, and the UI shows a toast and refreshes the totals. The token is saved to the shared `~/.hashtrack/config.json`, and open sessions upload their pending records with it right away. `/hashtrack-logout` (**Hashtrack: log out**) revokes the token. An old `~/.config/opencode/hashtrack/config.json` is moved to the shared file on first read. See the [main README](../../README.md#cloud-sync).
 
 ## What is recorded
 

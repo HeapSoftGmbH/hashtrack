@@ -20,4 +20,12 @@ describe("i18n catalog", () => {
 			expect(messages.openFailed, locale).toContain("{{error}}");
 		}
 	});
+
+	test("keeps the login and logout placeholders", () => {
+		for (const [locale, messages] of Object.entries(catalog)) {
+			expect(messages.loginPending, locale).toContain("{{code}}");
+			expect(messages.loginFailed, locale).toContain("{{error}}");
+			expect(messages.logoutFailed, locale).toContain("{{error}}");
+		}
+	});
 });

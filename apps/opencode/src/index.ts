@@ -1,49 +1,36 @@
-import { chmodSync, existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import {
 	type CloudConfig,
 	cloudProjectUrl,
+	logout,
+	readCloudConfig as readSharedCloudConfig,
 	repoIdentity,
 	Session,
+	startLogin,
 	type Tool,
+	tokenName,
 	type Usage,
+	waitForLogin,
 } from "@hashtrack/core";
 import { Plugin } from "@opencode/plugin";
-import { Hashtrack } from "./rpc";
+import { Hashtrack, type LoginEvent } from "./rpc";
 import { repoStats } from "./stats";
 import { closeViewer, viewerUrl } from "./web";
 
-function readCloudConfig(): CloudConfig | undefined {
+/** Pre-shared-config locations under opencode's config dir, then the pre-rename `witness`. */
+function legacyConfigFiles(): string[] {
 	const configRoot = join(
 		process.env.XDG_CONFIG_HOME || join(homedir(), ".config"),
 		"opencode",
 	);
-	// `witness` is the pre-rename config directory, kept as a fallback
-	const file = ["hashtrack", "witness"]
-		.map((dir) => join(configRoot, dir, "config.json"))
-		.find((candidate) => existsSync(candidate));
-	if (!file) return undefined;
+	return ["hashtrack", "witness"].map((dir) =>
+		join(configRoot, dir, "config.json"),
+	);
+}
 
-	let cfg: { token?: unknown; url?: unknown };
-	try {
-		cfg = JSON.parse(readFileSync(file, "utf8"));
-	} catch {
-		return undefined;
-	}
-
-	if (typeof cfg.token !== "string") return undefined;
-
-	try {
-		chmodSync(file, 0o600);
-	} catch {
-		// best effort: a read-only config file still works, it just stays world-readable
-	}
-
-	return {
-		token: cfg.token,
-		...(typeof cfg.url === "string" ? { url: cfg.url } : {}),
-	};
+function readCloudConfig(): CloudConfig | undefined {
+	return readSharedCloudConfig({ legacy: legacyConfigFiles() });
 }
 
 function scopeDirectory(input: unknown): string | undefined {
@@ -87,11 +74,21 @@ interface Run {
 export default Plugin.define({
 	id: "hashtrack",
 	async setup(ctx) {
-		const cloud = readCloudConfig();
-		await ctx.rpc.register(Hashtrack, {
-			stats: async (input) =>
-				repoStats(scopeDirectory(input) ?? ctx.location.directory, cloud),
+		let cloud = readCloudConfig();
+		const sessions = new Map<string, Session>();
+		// repositories whose pending records were offered to the cloud
+		const synced = new Set<string>();
+		let login: AbortController | undefined;
+		const registration = await ctx.rpc.register(Hashtrack, {
+			stats: async (input) => {
+				refreshCloud();
+				return repoStats(
+					scopeDirectory(input) ?? ctx.location.directory,
+					cloud,
+				);
+			},
 			web: async (input) => {
+				refreshCloud();
 				const directory = scopeDirectory(input) ?? ctx.location.directory;
 				// With a backend configured, open the cloud project page; the local
 				// dashboard is the offline/without-cloud fallback.
@@ -101,6 +98,50 @@ export default Plugin.define({
 						viewerUrl(directory),
 				};
 			},
+			login: async () => {
+				login?.abort();
+				const controller = new AbortController();
+				login = controller;
+				const request = startLogin();
+				// wait in the background: signing up can take minutes; the client
+				// opens the URL and hears back through the `login` event
+				void (async () => {
+					let event: LoginEvent;
+					try {
+						await waitForLogin(request, {
+							name: tokenName("opencode"),
+							signal: controller.signal,
+						});
+						refreshCloud();
+						await syncOpenSessions();
+						event = { userCode: request.userCode, status: "connected" };
+					} catch (error) {
+						if (controller.signal.aborted) return;
+						event = {
+							userCode: request.userCode,
+							status: "failed",
+							message: error instanceof Error ? error.message : String(error),
+						};
+					} finally {
+						if (login === controller) login = undefined;
+					}
+					try {
+						await registration.events.emit("login", { ...event });
+					} catch (error) {
+						console.error("hashtrack: failed to report the login", error);
+					}
+				})();
+				return {
+					verificationUrl: request.verificationUrl,
+					userCode: request.userCode,
+				};
+			},
+			logout: async () => {
+				login?.abort();
+				const result = await logout();
+				refreshCloud();
+				return result;
+			},
 		});
 
 		const instanceDirectory = normalize(ctx.location.directory);
@@ -108,9 +149,7 @@ export default Plugin.define({
 
 		// A plugin instance is loaded per location and the event stream is server-wide,
 		// so events of sessions in other locations belong to another instance: ignore them.
-		const sessions = new Map<string, Session>();
 		const sessionDirectories = new Map<string, string>();
-		const synced = new Set<string>();
 		const names = new Map<string, string>();
 		const sessionModels = new Map<string, string>();
 		const runs = new Map<string, Run>();
@@ -214,13 +253,41 @@ export default Plugin.define({
 				session.sessionName = names.get(sessionID) ?? "";
 				sessions.set(sessionID, session);
 			}
-			// sync once per repository, not once per plugin lifetime
-			const key = normalize(directory);
-			if (!synced.has(key)) {
-				synced.add(key);
-				await session.syncPending();
-			}
+			await syncRepo(sessionID, session);
 			return session;
+		}
+
+		/** Upload a repository's pending records once per config, not once per plugin lifetime. */
+		async function syncRepo(
+			sessionID: string,
+			session: Session,
+		): Promise<void> {
+			const key = normalize(
+				sessionDirectories.get(sessionID) ?? ctx.location.directory,
+			);
+			if (synced.has(key)) return;
+			synced.add(key);
+			await session.syncPending();
+		}
+
+		/**
+		 * Re-read the shared config: a login or logout (here, in another opencode
+		 * location, or in another harness) applies to the running sessions, and
+		 * their pending records upload on the next `ensure`. Called where it
+		 * matters (session start, idle before the upload, the RPCs), not per event.
+		 */
+		function refreshCloud(): void {
+			const next = readCloudConfig();
+			if (next?.token === cloud?.token && next?.url === cloud?.url) return;
+			cloud = next;
+			for (const session of sessions.values()) session.setCloud(cloud);
+			synced.clear();
+		}
+
+		/** Upload what open sessions' repositories still hold, e.g. right after login. */
+		async function syncOpenSessions(): Promise<void> {
+			for (const [sessionID, session] of sessions)
+				await syncRepo(sessionID, session);
 		}
 
 		function runFor(sessionID: string): Run {
@@ -298,6 +365,8 @@ export default Plugin.define({
 		async function onIdle(sessionID: string): Promise<void> {
 			const session = sessions.get(sessionID);
 			if (!session) return;
+			// the upload below uses whatever login is current now
+			refreshCloud();
 			names.delete(sessionID);
 			sessionModels.delete(sessionID);
 			await session.flush();
@@ -359,6 +428,7 @@ export default Plugin.define({
 									);
 								// another location's instance records that session
 								if (!isOurLocation(directory)) break;
+								refreshCloud();
 								const session = await ensure(sessionID);
 								if (name) session.sessionName = name;
 								break;
@@ -490,6 +560,7 @@ export default Plugin.define({
 
 		return async () => {
 			controller.abort();
+			login?.abort();
 			await Promise.all(
 				[...sessions.values()].map((session) => session.flush()),
 			);

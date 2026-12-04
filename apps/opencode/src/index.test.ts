@@ -103,9 +103,12 @@ let prevXdg: string | undefined;
 let stream: ReturnType<typeof eventStream>;
 let cleanup: Awaited<ReturnType<typeof plugin.setup>>;
 let methods: Record<string, (input: unknown) => Promise<unknown>>;
+let emitted: Array<[string, unknown]>;
+let prevConfigDir: string | undefined;
 
 const start = async (directory = cwd) => {
 	stream = eventStream();
+	emitted = [];
 	cleanup = await plugin.setup({
 		location: {
 			directory,
@@ -119,7 +122,10 @@ const start = async (directory = cwd) => {
 			) => {
 				methods = registered;
 				return {
-					events: { emit: async () => {} },
+					events: {
+						emit: async (name: string, data: unknown) =>
+							void emitted.push([name, data]),
+					},
 					dispose: async () => {},
 				};
 			},
@@ -148,6 +154,9 @@ beforeEach(() => {
 	// with it in place every flush would upload fixture records to the production endpoint
 	prevXdg = process.env.XDG_CONFIG_HOME;
 	process.env.XDG_CONFIG_HOME = join(cwd, "xdg");
+	// and the shared ~/.hashtrack/config.json, which the legacy file migrates into
+	prevConfigDir = process.env.HASHTRACK_CONFIG_DIR;
+	process.env.HASHTRACK_CONFIG_DIR = join(cwd, "shared-config");
 });
 
 afterEach(async () => {
@@ -155,6 +164,8 @@ afterEach(async () => {
 	cleanup = undefined;
 	if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
 	else process.env.XDG_CONFIG_HOME = prevXdg;
+	if (prevConfigDir === undefined) delete process.env.HASHTRACK_CONFIG_DIR;
+	else process.env.HASHTRACK_CONFIG_DIR = prevConfigDir;
 	rmSync(cwd, { recursive: true, force: true });
 });
 
@@ -624,6 +635,182 @@ describe("opencode adapter", () => {
 		// an uploaded record is archived, so usage.jsonl is empty
 		expect(record(cwd)).toHaveLength(0);
 		expect(record(cwd, "synced.jsonl")).toHaveLength(1);
+	});
+
+	test("the legacy opencode config moves to the shared file", async () => {
+		const dir = join(cwd, "xdg", "opencode", "hashtrack");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "config.json"), JSON.stringify({ token: "tok" }));
+		await start();
+		expect(existsSync(join(dir, "config.json"))).toBe(false);
+		expect(
+			JSON.parse(
+				readFileSync(join(cwd, "shared-config", "config.json"), "utf8"),
+			),
+		).toEqual({ token: "tok" });
+	});
+
+	test("login saves the token, uploads pending records and reports back", async () => {
+		const calls: Array<{ url: string; method: string; auth: string | null }> =
+			[];
+		let approved = false;
+		const original = globalThis.fetch;
+		globalThis.fetch = (async (
+			input: Parameters<typeof fetch>[0],
+			init?: Parameters<typeof fetch>[1],
+		) => {
+			const url = String(input);
+			const method = init?.method ?? "GET";
+			calls.push({
+				url,
+				method,
+				auth: new Headers(init?.headers).get("authorization"),
+			});
+			if (url.endsWith("/api/cli/token")) {
+				if (method === "DELETE") return new Response(null, { status: 204 });
+				return approved
+					? Response.json({ token: "ht_new" })
+					: Response.json({ status: "pending" }, { status: 202 });
+			}
+			return Response.json({ inserted: 1 });
+		}) as typeof fetch;
+
+		try {
+			await start();
+			// recorded before login: stays pending
+			await emit("session.step.ended", {
+				sessionID: "ses-1",
+				assistantMessageID: "msg-1",
+				finish: "stop",
+				cost: 0.1,
+				tokens: tokens(),
+			});
+			await emit("session.idle", { sessionID: "ses-1" });
+			expect(record(cwd)).toHaveLength(1);
+
+			const login = (await methods.login?.({})) as {
+				verificationUrl: string;
+				userCode: string;
+			};
+			expect(login.userCode).toMatch(/^[0-9a-f]{8}$/);
+			expect(login.verificationUrl).toStartWith(
+				"https://www.hashtrack.ai/cli/authorize?code=",
+			);
+
+			approved = true;
+			for (let i = 0; i < 100 && emitted.length === 0; i++) await Bun.sleep(50);
+			expect(emitted).toEqual([
+				["login", { userCode: login.userCode, status: "connected" }],
+			]);
+			expect(
+				JSON.parse(
+					readFileSync(join(cwd, "shared-config", "config.json"), "utf8"),
+				),
+			).toEqual({ token: "ht_new" });
+			// the open session's pending record went up with the new token
+			expect(calls.filter((c) => c.url.endsWith("/api/ingest"))).toEqual([
+				{
+					url: "https://www.hashtrack.ai/api/ingest",
+					method: "POST",
+					auth: "Bearer ht_new",
+				},
+			]);
+			expect(record(cwd)).toHaveLength(0);
+			expect(record(cwd, "synced.jsonl")).toHaveLength(1);
+
+			expect(await methods.logout?.({})).toEqual({
+				loggedIn: true,
+				revoked: true,
+			});
+			expect(calls.at(-1)).toMatchObject({
+				method: "DELETE",
+				auth: "Bearer ht_new",
+			});
+			expect(
+				JSON.parse(
+					readFileSync(join(cwd, "shared-config", "config.json"), "utf8"),
+				),
+			).toEqual({});
+
+			// after logout the next run stays local
+			await emit("session.step.ended", {
+				sessionID: "ses-1",
+				assistantMessageID: "msg-2",
+				finish: "stop",
+				cost: 0.1,
+				tokens: tokens(),
+			});
+			await emit("session.idle", { sessionID: "ses-1" });
+			expect(calls.filter((c) => c.url.endsWith("/api/ingest"))).toHaveLength(
+				1,
+			);
+			expect(record(cwd)).toHaveLength(1);
+		} finally {
+			globalThis.fetch = original;
+		}
+	});
+
+	test("a login made in another harness applies at the next idle", async () => {
+		const calls: string[] = [];
+		const original = globalThis.fetch;
+		globalThis.fetch = (async (
+			input: Parameters<typeof fetch>[0],
+			init?: Parameters<typeof fetch>[1],
+		) => {
+			calls.push(
+				`${String(input)}|${new Headers(init?.headers).get("authorization")}`,
+			);
+			return Response.json({ inserted: 1 });
+		}) as typeof fetch;
+		try {
+			await start();
+			await emit("session.step.ended", {
+				sessionID: "ses-1",
+				assistantMessageID: "msg-1",
+				finish: "stop",
+				cost: 0.1,
+				tokens: tokens(),
+			});
+			// e.g. /hashtrack:login in pi, mid-run
+			mkdirSync(join(cwd, "shared-config"), { recursive: true });
+			writeFileSync(
+				join(cwd, "shared-config", "config.json"),
+				JSON.stringify({ token: "ht_pi" }),
+			);
+			await emit("session.idle", { sessionID: "ses-1" });
+			expect(calls).toEqual([
+				"https://www.hashtrack.ai/api/ingest|Bearer ht_pi",
+			]);
+		} finally {
+			globalThis.fetch = original;
+		}
+	});
+
+	test("an expired login is reported as failed", async () => {
+		const original = globalThis.fetch;
+		globalThis.fetch = (async () =>
+			Response.json(
+				{ error: "Expired" },
+				{ status: 410 },
+			)) as unknown as typeof fetch;
+		try {
+			await start();
+			const login = (await methods.login?.({})) as { userCode: string };
+			const userCode = login.userCode;
+			for (let i = 0; i < 50 && emitted.length === 0; i++) await Bun.sleep(10);
+			expect(emitted).toEqual([
+				[
+					"login",
+					{
+						userCode,
+						status: "failed",
+						message: "The login code expired. Run login again.",
+					},
+				],
+			]);
+		} finally {
+			globalThis.fetch = original;
+		}
 	});
 
 	test("opens the cloud project page when cloud is configured", async () => {
