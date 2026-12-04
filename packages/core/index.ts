@@ -14,9 +14,9 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { type CloudConfig, cloudBaseUrl, DEFAULT_CLOUD_URL } from "./auth";
+import { type CloudConfig, cloudBaseUrl, DEFAULT_CLOUD_URL } from "./auth.ts";
 
-export * from "./auth";
+export * from "./auth.ts";
 
 export interface Usage {
 	in: number; // Input Token

@@ -148,12 +148,14 @@ export function startLogin({ url }: { url?: string } = {}): LoginRequest {
 export type LoginFailure = "expired" | "timeout" | "aborted" | "rejected";
 
 export class LoginError extends Error {
-	constructor(
-		public readonly reason: LoginFailure,
-		message: string,
-	) {
+	// a plain field, not a parameter property: Node's type stripping (the
+	// local-web vite config imports core) rejects those
+	readonly reason: LoginFailure;
+
+	constructor(reason: LoginFailure, message: string) {
 		super(message);
 		this.name = "LoginError";
+		this.reason = reason;
 	}
 }
 
