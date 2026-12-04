@@ -1,5 +1,5 @@
-import { execSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, readFileSync } from "node:fs";
+import { execSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { homedir } from "node:os";
 import { dirname, extname, join } from "node:path";
@@ -12,12 +12,19 @@ import {
 import {
 	type CloudConfig,
 	cloudProjectUrl,
+	LoginError,
+	logout,
+	openUrl,
 	readCloudProject,
 	readRepoRecords,
+	readCloudConfig as readSharedCloudConfig,
 	repoIdentity,
 	Session,
+	startLogin,
 	type Tool,
+	tokenName,
 	type Usage,
+	waitForLogin,
 } from "@hashtrack/core";
 import {
 	compactNumberFormatter,
@@ -28,32 +35,25 @@ import {
 
 const PORT = 4444;
 
-function readCloudConfig(): CloudConfig | undefined {
+/** Pre-shared-config locations: `<pi root>/hashtrack`, then the pre-rename `witness`. */
+function legacyConfigFiles(): string[] {
 	const agentDir =
 		process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
-	// `witness` is the pre-rename config directory, kept as a fallback
-	const file = ["hashtrack", "witness"]
-		.map((dir) => join(dirname(agentDir), dir, "config.json"))
-		.find((candidate) => existsSync(candidate));
-	if (!file) return undefined;
+	return ["hashtrack", "witness"].map((dir) =>
+		join(dirname(agentDir), dir, "config.json"),
+	);
+}
 
-	let cfg: { token?: unknown; url?: unknown };
-	try {
-		cfg = JSON.parse(readFileSync(file, "utf8"));
-	} catch {
-		return undefined;
-	}
+function readCloudConfig(): CloudConfig | undefined {
+	return readSharedCloudConfig({ legacy: legacyConfigFiles() });
+}
 
-	if (typeof cfg.token !== "string") return undefined;
+function open(url: string, c: ExtensionContext): void {
+	if (!openUrl(url)) c.ui.notify(`hashtrack: ${url}`, "info");
+}
 
-	try {
-		chmodSync(file, 0o600);
-	} catch {}
-
-	return {
-		token: cfg.token,
-		...(typeof cfg.url === "string" ? { url: cfg.url } : {}),
-	};
+function errorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
 }
 
 export default function main(pi: ExtensionAPI) {
@@ -66,6 +66,7 @@ export default function main(pi: ExtensionAPI) {
 	let cloudTotals: { tokens: number; cost: number } | undefined;
 	let runTokens = 0;
 	let runCost = 0;
+	let login: AbortController | undefined;
 
 	function harnessVersion(): string {
 		if (!piVersion) {
@@ -223,7 +224,22 @@ export default function main(pi: ExtensionAPI) {
 		renderStatus();
 	});
 
+	/** Apply a config change (login/logout, also from another harness) to this session. */
+	async function applyCloud(next: CloudConfig | undefined): Promise<void> {
+		cloud = next;
+		session.setCloud(cloud);
+		await session.syncPending();
+		await refreshCloud();
+		renderStatus();
+	}
+
 	pi.on("agent_settled", async () => {
+		// pick up a login or logout done in another harness since the session started
+		const current = readCloudConfig();
+		if (current?.token !== cloud?.token || current?.url !== cloud?.url) {
+			cloud = current;
+			session.setCloud(cloud);
+		}
 		await session.flush();
 		// the flush uploads the run, so the cloud total now includes it
 		await refreshCloud();
@@ -239,11 +255,7 @@ export default function main(pi: ExtensionAPI) {
 			// dashboard is the offline/without-cloud fallback.
 			const cloudUrl = cloudProjectUrl(cloud, repoIdentity());
 			if (cloudUrl) {
-				if (process.platform === "darwin") {
-					spawn("open", [cloudUrl], { stdio: "ignore" });
-				} else {
-					c.ui.notify(`hashtrack: ${cloudUrl}`, "info");
-				}
+				open(cloudUrl, c);
 				return;
 			}
 
@@ -318,15 +330,68 @@ export default function main(pi: ExtensionAPI) {
 				}
 			}
 
-			if (process.platform === "darwin") {
-				spawn("open", [`http://localhost:${PORT}`], { stdio: "ignore" });
-			} else {
-				c.ui.notify(`hashtrack: http://localhost:${PORT}`, "info");
-			}
+			open(`http://localhost:${PORT}`, c);
+		},
+	});
+
+	pi.registerCommand("hashtrack:login", {
+		description:
+			"Connect hashtrack to your cloud account (sign up if you have none)",
+		handler: async (_args, c) => {
+			login?.abort();
+			const controller = new AbortController();
+			login = controller;
+			const request = startLogin();
+			openUrl(request.verificationUrl);
+			c.ui.notify(
+				`hashtrack: confirm code ${request.userCode} in your browser — ${request.verificationUrl}`,
+				"info",
+			);
+			// wait in the background: signing up can take minutes, the prompt stays usable
+			void waitForLogin(request, {
+				name: tokenName("pi"),
+				signal: controller.signal,
+			})
+				.then(async (config) => {
+					await applyCloud(config);
+					c.ui.notify(
+						"hashtrack: logged in, usage now syncs to the cloud",
+						"info",
+					);
+				})
+				.catch((error) => {
+					if (error instanceof LoginError && error.reason === "aborted") return;
+					c.ui.notify(
+						`hashtrack: login failed — ${errorMessage(error)}`,
+						"error",
+					);
+				})
+				.finally(() => {
+					if (login === controller) login = undefined;
+				});
+		},
+	});
+
+	pi.registerCommand("hashtrack:logout", {
+		description:
+			"Disconnect hashtrack from the cloud and revoke this machine's token",
+		handler: async (_args, c) => {
+			login?.abort();
+			const { loggedIn, revoked } = await logout();
+			await applyCloud(undefined);
+			c.ui.notify(
+				!loggedIn
+					? "hashtrack: not logged in"
+					: revoked
+						? "hashtrack: logged out"
+						: "hashtrack: logged out locally; the cloud was unreachable, revoke the token on the tokens page",
+				loggedIn && !revoked ? "warning" : "info",
+			);
 		},
 	});
 
 	pi.on("session_shutdown", async () => {
+		login?.abort();
 		server?.closeAllConnections?.();
 		server?.close();
 		await session.flush();

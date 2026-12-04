@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
 	chmodSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -20,6 +21,7 @@ type FakeCtx = {
 	model?: { provider: string; name: string };
 	ui: {
 		setStatus: (id: string, text: string) => void;
+		notify: (message: string, type?: string) => void;
 		theme: {
 			fg: (style: string, text: string) => string;
 			style: (text: string, options: unknown) => string;
@@ -29,9 +31,12 @@ type FakeCtx = {
 
 type PiEvent = Record<string, unknown>;
 type Handler = (event: PiEvent | undefined, ctx: FakeCtx) => unknown;
+type Command = (args: string, ctx: FakeCtx) => Promise<void>;
 
 function setup(model?: { provider: string; name: string }) {
 	const handlers = new Map<string, Handler>();
+	const commands = new Map<string, Command>();
+	const notes: Array<{ message: string; type?: string }> = [];
 	const status: string[] = [];
 	const styles: unknown[] = [];
 	const ctx: FakeCtx = {
@@ -39,6 +44,7 @@ function setup(model?: { provider: string; name: string }) {
 		model,
 		ui: {
 			setStatus: (id, text) => status.push(`${id}:${text}`),
+			notify: (message, type) => notes.push({ message, type }),
 			theme: {
 				fg: (_style, text) => text,
 				style: (text, options) => {
@@ -50,7 +56,8 @@ function setup(model?: { provider: string; name: string }) {
 	};
 	const pi = {
 		on: (name: string, h: Handler) => void handlers.set(name, h),
-		registerCommand: () => {},
+		registerCommand: (name: string, options: { handler: Command }) =>
+			void commands.set(name, options.handler),
 	};
 	main(pi as unknown as ExtensionAPI);
 	const emit = (
@@ -59,7 +66,12 @@ function setup(model?: { provider: string; name: string }) {
 		ctxOverride?: FakeCtx,
 	): Promise<unknown> =>
 		Promise.resolve(handlers.get(name)?.(event, ctxOverride ?? ctx));
-	return { status, emit, ctx, styles };
+	const run = (name: string) => {
+		const handler = commands.get(name);
+		if (!handler) throw new Error(`no command ${name}`);
+		return handler("", ctx);
+	};
+	return { status, emit, ctx, styles, notes, run };
 }
 
 const record = (file = "usage.jsonl"): AgentTurnRecord[] => {
@@ -72,6 +84,7 @@ const record = (file = "usage.jsonl"): AgentTurnRecord[] => {
 let cwd: string;
 let prevCwd: string;
 let prevAgentDir: string | undefined;
+let prevConfigDir: string | undefined;
 
 beforeEach(() => {
 	cwd = mkdtempSync(join(tmpdir(), "hashtrack-pi-cwd-"));
@@ -80,11 +93,17 @@ beforeEach(() => {
 	cwd = process.cwd();
 	prevAgentDir = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = join(cwd, "agent");
+	// keep the developer's real ~/.hashtrack/config.json out of the tests
+	prevConfigDir = process.env.HASHTRACK_CONFIG_DIR;
+	process.env.HASHTRACK_CONFIG_DIR = join(cwd, "shared-config");
+	process.env.HASHTRACK_NO_BROWSER = "1";
 });
 
 afterEach(() => {
 	if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 	else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+	if (prevConfigDir === undefined) delete process.env.HASHTRACK_CONFIG_DIR;
+	else process.env.HASHTRACK_CONFIG_DIR = prevConfigDir;
 	process.chdir(prevCwd);
 	rmSync(cwd, { recursive: true, force: true });
 });
@@ -226,7 +245,8 @@ describe("pi adapter", () => {
 		});
 	});
 
-	// Config lives at <pi root>/hashtrack/config.json, i.e. ~/.pi/hashtrack/config.json.
+	// The legacy config at <pi root>/hashtrack/config.json (~/.pi/hashtrack) is
+	// moved to the shared ~/.hashtrack/config.json on the first read.
 	const cloudConfig = (config?: object) => {
 		const root = mkdtempSync(join(tmpdir(), "hashtrack-pi-root-"));
 		const agentDir = join(root, "agent");
@@ -244,7 +264,7 @@ describe("pi adapter", () => {
 		};
 	};
 
-	test("cloud config from ~/.pi/hashtrack/config.json is uploaded on settle", async () => {
+	test("legacy cloud config from ~/.pi/hashtrack/config.json is uploaded on settle", async () => {
 		const cleanup = cloudConfig({
 			url: "https://api.example.com",
 			token: "t",
@@ -273,25 +293,136 @@ describe("pi adapter", () => {
 		}
 	});
 
-	test("the token file is tightened to owner-only on read", async () => {
+	test("the legacy config moves to the shared file, owner-only", async () => {
 		const cleanup = cloudConfig({ token: "t" });
-		const file = join(
+		const legacy = join(
 			dirname(process.env.PI_CODING_AGENT_DIR ?? ""),
 			"hashtrack",
 			"config.json",
 		);
-		chmodSync(file, 0o644); // start world-readable, as a plain create would
+		const shared = join(process.env.HASHTRACK_CONFIG_DIR ?? "", "config.json");
 		const originalFetch = globalThis.fetch;
 		globalThis.fetch = (async () =>
 			new Response("{}")) as unknown as typeof fetch;
 		try {
 			const { emit } = setup();
 			await emit("session_start", { reason: "user" });
-			expect(statSync(file).mode & 0o777).toBe(0o600);
+			expect(existsSync(legacy)).toBe(false);
+			expect(JSON.parse(readFileSync(shared, "utf8"))).toEqual({ token: "t" });
+			expect(statSync(shared).mode & 0o777).toBe(0o600);
 		} finally {
 			globalThis.fetch = originalFetch;
 			cleanup();
 		}
+	});
+
+	test("a world-readable shared config is tightened to owner-only on read", async () => {
+		const shared = join(process.env.HASHTRACK_CONFIG_DIR ?? "", "config.json");
+		mkdirSync(dirname(shared), { recursive: true });
+		writeFileSync(shared, '{"token":"t"}');
+		chmodSync(shared, 0o644);
+		const originalFetch = globalThis.fetch;
+		globalThis.fetch = (async () =>
+			new Response("{}")) as unknown as typeof fetch;
+		try {
+			const { emit } = setup();
+			await emit("session_start", { reason: "user" });
+			expect(statSync(shared).mode & 0o777).toBe(0o600);
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	});
+
+	test("login saves the token and the running session starts uploading", async () => {
+		const calls: Array<{ url: string; method: string; body?: string }> = [];
+		let approved = false;
+		const originalFetch = globalThis.fetch;
+		globalThis.fetch = (async (
+			url: string | URL | Request,
+			init?: RequestInit,
+		) => {
+			calls.push({
+				url: String(url),
+				method: init?.method ?? "GET",
+				body: typeof init?.body === "string" ? init.body : undefined,
+			});
+			if (String(url).endsWith("/api/cli/token")) {
+				if (init?.method === "DELETE")
+					return new Response(null, { status: 204 });
+				return approved
+					? Response.json({ token: "ht_new" })
+					: Response.json({ status: "pending" }, { status: 202 });
+			}
+			if (String(url).includes("/api/project?"))
+				return Response.json({ tokens: 1000, cost: 1 });
+			return Response.json({ inserted: 1 });
+		}) as typeof fetch;
+		try {
+			const { emit, run, notes, status } = setup();
+			await emit("session_start", { reason: "user" });
+			// a run recorded before login stays pending
+			await emit("agent_start", {});
+			await emit("turn_end", {});
+			await emit("agent_settled");
+			expect(calls.some((c) => c.url.endsWith("/api/ingest"))).toBe(false);
+
+			await run("hashtrack:login");
+			const codeNote = notes.at(-1)?.message ?? "";
+			expect(codeNote).toMatch(/confirm code [0-9a-f]{8}/);
+			expect(codeNote).toContain(
+				"https://www.hashtrack.ai/cli/authorize?code=",
+			);
+
+			approved = true;
+			for (
+				let i = 0;
+				i < 100 && !notes.at(-1)?.message.includes("logged in");
+				i++
+			)
+				await Bun.sleep(50);
+			expect(notes.at(-1)?.message).toContain("logged in");
+
+			const shared = join(
+				process.env.HASHTRACK_CONFIG_DIR ?? "",
+				"config.json",
+			);
+			expect(JSON.parse(readFileSync(shared, "utf8"))).toEqual({
+				token: "ht_new",
+			});
+			const tokenCall = calls.find((c) => c.url.endsWith("/api/cli/token"));
+			expect(JSON.parse(tokenCall?.body ?? "{}").name).toMatch(/^pi on /);
+			// the pending run went up right away, and the footer shows the cloud total
+			expect(calls.filter((c) => c.url.endsWith("/api/ingest"))).toHaveLength(
+				1,
+			);
+			expect(record()).toHaveLength(0);
+			expect(record("synced.jsonl")).toHaveLength(1);
+			expect(status.at(-1)).toBe(`hashtrack:${hashtrackMark} 1K · $1.00`);
+
+			await run("hashtrack:logout");
+			expect(notes.at(-1)?.message).toBe("hashtrack: logged out");
+			expect(calls.at(-1)).toMatchObject({ method: "DELETE" });
+			// emptied, not deleted: a missing file would re-migrate a legacy token
+			expect(JSON.parse(readFileSync(shared, "utf8"))).toEqual({});
+
+			// after logout nothing is uploaded
+			const ingests = calls.filter((c) => c.url.endsWith("/api/ingest")).length;
+			await emit("agent_start", {});
+			await emit("turn_end", {});
+			await emit("agent_settled");
+			expect(calls.filter((c) => c.url.endsWith("/api/ingest"))).toHaveLength(
+				ingests,
+			);
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	});
+
+	test("logout without a login says so", async () => {
+		const { emit, run, notes } = setup();
+		await emit("session_start", { reason: "user" });
+		await run("hashtrack:logout");
+		expect(notes.at(-1)?.message).toBe("hashtrack: not logged in");
 	});
 
 	test("token-only config falls back to the default API base", async () => {
