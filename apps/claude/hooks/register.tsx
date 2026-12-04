@@ -91,6 +91,96 @@ async function refresh($: EngineInterface): Promise<void> {
 	}
 }
 
+type LoginLine =
+	| { status: "pending"; verificationUrl: string; userCode: string }
+	| { status: "connected" }
+	| { status: "failed"; message: string };
+
+type LogoutResult = { loggedIn: boolean; revoked: boolean };
+
+const NO_NODE =
+	"Hashtrack needs Node.js to log in. Install Node.js 18 or newer.";
+
+/**
+ * Runs the recorder's `login`, which opens the browser and waits there for the
+ * person (signing up included). The command answers with the code once the
+ * first line is in; the loop runs on and toasts how it ended.
+ */
+function login($: EngineInterface): Promise<string> {
+	return new Promise((resolve) => {
+		let answered = false;
+		const answer = (text: string) => {
+			if (answered) return;
+			answered = true;
+			resolve(text);
+		};
+		const finish = (text: string) => {
+			if (answered) $.ui.toast(text, { timeoutMs: 8_000 });
+			else answer(text);
+		};
+
+		void (async () => {
+			let buffer = "";
+			let ended = false;
+			try {
+				const child = $.process.spawn({
+					argv: ["node", `${$.plugin.root}/dist/hook.js`, "login"],
+				});
+				for await (const { stream, text } of child) {
+					if (stream !== "stdout") continue;
+					buffer += text;
+					let newline = buffer.indexOf("\n");
+					while (newline >= 0) {
+						const line = buffer.slice(0, newline);
+						buffer = buffer.slice(newline + 1);
+						newline = buffer.indexOf("\n");
+						let parsed: LoginLine;
+						try {
+							parsed = JSON.parse(line);
+						} catch {
+							continue;
+						}
+						if (parsed.status === "pending") {
+							answer(
+								`Opening your browser to connect Hashtrack. Confirm code ${parsed.userCode} there, signing up first if you have no account.\n${parsed.verificationUrl}`,
+							);
+						} else if (parsed.status === "connected") {
+							ended = true;
+							finish("Hashtrack: logged in. Usage now syncs to the cloud.");
+							void refresh($);
+						} else {
+							ended = true;
+							finish(`Hashtrack: login failed. ${parsed.message}`);
+						}
+					}
+				}
+			} catch {
+				ended = true;
+				finish(NO_NODE);
+			}
+			if (!ended) finish("Hashtrack: login stopped before it finished.");
+		})();
+	});
+}
+
+async function logout($: EngineInterface): Promise<string> {
+	try {
+		const { exitCode, stdout } = await $.process.run(
+			["node", `${$.plugin.root}/dist/hook.js`, "logout"],
+			{ timeoutMs: 20_000 },
+		);
+		const result = exitCode === 0 ? (JSON.parse(stdout) as LogoutResult) : null;
+		if (!result) return "Hashtrack: could not log out.";
+		void refresh($);
+		if (!result.loggedIn) return "Hashtrack: not logged in.";
+		return result.revoked
+			? "Hashtrack: logged out."
+			: "Hashtrack: logged out here, but the cloud was unreachable. Revoke the token on the tokens page.";
+	} catch {
+		return NO_NODE;
+	}
+}
+
 function isBroken(
 	status: NodeStatus,
 ): status is Extract<NodeStatus, { state: "missing" | "outdated" }> {
@@ -114,6 +204,15 @@ export const register: Register = (on) => {
 			name: "hashtrack",
 			description: "Show Hashtrack usage details",
 		});
+		await $.command.register({
+			name: "hashtrack-login",
+			description:
+				"Connect Hashtrack to your cloud account (sign up if you have none)",
+		});
+		await $.command.register({
+			name: "hashtrack-logout",
+			description: "Stop syncing to the cloud and revoke this machine's token",
+		});
 		void checkAndRefresh($);
 
 		return next(e);
@@ -124,6 +223,14 @@ export const register: Register = (on) => {
 
 		return { text: "Hashtrack pane opened." };
 	});
+
+	on("command.run", { command: "hashtrack-login" }, async ($) => ({
+		text: await login($),
+	}));
+
+	on("command.run", { command: "hashtrack-logout" }, async ($) => ({
+		text: await logout($),
+	}));
 
 	// The Stop hook (hooks.json) records the turn; read the totals after it.
 	// A throw here must not cost the recording: the catch runs the rest anyway.

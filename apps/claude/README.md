@@ -69,13 +69,7 @@ Hooks only write locally. If cloud sync is configured, they start a detached `no
 
 ## Cloud sync
 
-Opt in by creating `~/.claude/hashtrack/config.json` (respects `CLAUDE_CONFIG_DIR`):
-
-```json
-{ "token": "..." }
-```
-
-Same shape and behavior as the [pi adapter](../../README.md#cloud-sync). The file is tightened to `chmod 600` on first read.
+Run `/hashtrack-login`. It opens your browser, where you sign in (or sign up) and confirm the code it shows. While you do that, a `node dist/hook.js login` child waits in the background, and a toast says when the login finished. The token goes into the shared `~/.hashtrack/config.json`, used by every hashtrack agent. `/hashtrack-logout` revokes it. An old `~/.claude/hashtrack/config.json` (respects `CLAUDE_CONFIG_DIR`) is moved there on first read. Same shape and behavior as the [pi adapter](../../README.md#cloud-sync).
 
 When cloud sync is configured, the footer's repo total comes from `GET /api/project` (tokens and cost only, including other machines and contributors of a claimed repository). The session line, models and tools in the pane stay local. A failed request keeps the local total.
 

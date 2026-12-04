@@ -1,10 +1,16 @@
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 import {
+	LoginError,
+	logout,
+	openUrl,
 	readCloudProject,
 	repoIdentity,
 	repoRoot,
 	repoTally,
+	startLogin,
+	tokenName,
+	waitForLogin,
 } from "@hashtrack/core";
 import {
 	type Action,
@@ -44,6 +50,17 @@ async function main(): Promise<void> {
 		return;
 	}
 
+	// Not hooks either: the UI module's /hashtrack-login and /hashtrack-logout.
+	// Each prints one JSON object per line.
+	if (process.argv[2] === "login") {
+		await login();
+		return;
+	}
+	if (process.argv[2] === "logout") {
+		writeLine(await logout());
+		return;
+	}
+
 	const action = process.argv[2] as Action;
 	if (!ACTIONS.includes(action)) return;
 
@@ -61,15 +78,47 @@ async function main(): Promise<void> {
 	const result = await runHook(action, input);
 	if (result.output) process.stdout.write(JSON.stringify(result.output));
 
-	if (result.upload && process.argv[1]) {
-		// upload outside the hook: detached, so neither the prompt nor a `claude -p`
-		// teardown waits for (or kills) the network request
-		spawn(
-			process.execPath,
-			[process.argv[1], "sync", input.cwd ?? process.cwd()],
-			{ detached: true, stdio: "ignore" },
-		).unref();
+	if (result.upload) uploadInBackground(input.cwd ?? process.cwd());
+}
+
+function writeLine(value: object): void {
+	process.stdout.write(`${JSON.stringify(value)}\n`);
+}
+
+/** Upload outside the hook: detached, so neither the prompt nor a `claude -p` teardown waits for (or kills) the network request. */
+function uploadInBackground(cwd: string): void {
+	if (!process.argv[1]) return;
+	spawn(process.execPath, [process.argv[1], "sync", cwd], {
+		detached: true,
+		stdio: "ignore",
+	}).unref();
+}
+
+/**
+ * `{"status":"pending",verificationUrl,userCode}` at once, then
+ * `{"status":"connected"}` or `{"status":"failed",message}` when the browser
+ * finishes (signing up included) or the code expires.
+ */
+async function login(): Promise<void> {
+	const request = startLogin();
+	openUrl(request.verificationUrl);
+	writeLine({
+		status: "pending",
+		verificationUrl: request.verificationUrl,
+		userCode: request.userCode,
+	});
+	try {
+		await waitForLogin(request, { name: tokenName("claude") });
+	} catch (error) {
+		writeLine({
+			status: "failed",
+			message: error instanceof LoginError ? error.message : String(error),
+		});
+		return;
 	}
+	// what this repo recorded before the login goes up now
+	uploadInBackground(process.cwd());
+	writeLine({ status: "connected" });
 }
 
 // tracking must never break the user's session: swallow everything, exit 0

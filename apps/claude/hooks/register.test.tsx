@@ -186,3 +186,93 @@ test("a supported Node.js shows the totals", async ($, on) => {
 
 	expect((await ui.find({ key: "totals" }))?.text).toBe("⣏ 3.3M · $2.44");
 });
+
+/** Let the login loop, which runs on after the command answers, catch up. */
+async function settle<T>(
+	read: () => T,
+	done: (value: T) => boolean,
+): Promise<T> {
+	for (let i = 0; i < 200 && !done(read()); i++) {
+		await new Promise((resolve) => setTimeout(resolve, 5));
+	}
+	return read();
+}
+
+/** The recorder's `login` as a child: the lines it prints, piece by piece. */
+function loginChild(on: On, lines: object[], toasts: string[]) {
+	const spawned: string[][] = [];
+	on("process.spawn", async function* (_, e) {
+		spawned.push([...e.argv]);
+		for (const line of lines) {
+			// split one line across pieces: the module must buffer to newlines
+			const text = `${JSON.stringify(line)}\n`;
+			yield { stream: "stdout" as const, text: text.slice(0, 5) };
+			yield { stream: "stdout" as const, text: text.slice(5) };
+		}
+		return { value: { code: 0, signal: null } };
+	});
+	on("ui.toast", (_, e) => {
+		toasts.push(e.text);
+		return { value: undefined };
+	});
+	return spawned;
+}
+
+const PENDING = {
+	status: "pending",
+	verificationUrl: "https://www.hashtrack.ai/cli/authorize?code=c",
+	userCode: "abcd1234",
+};
+
+test("/hashtrack-login answers with the code, then toasts the login", async ($, on) => {
+	const { runs } = engine(on, JSON.stringify(SUMMARY));
+	const toasts: string[] = [];
+	const spawned = loginChild(on, [PENDING, { status: "connected" }], toasts);
+
+	const { text } = await $.command.run({ command: "hashtrack-login" });
+	expect(text).toContain("abcd1234");
+	expect(text).toContain(PENDING.verificationUrl);
+	expect(spawned[0]?.slice(2)).toEqual(["login"]);
+
+	expect(
+		await settle(
+			() => toasts,
+			(t) => t.length > 0,
+		),
+	).toEqual(["Hashtrack: logged in. Usage now syncs to the cloud."]);
+	// the footer reads the totals again, now from the cloud
+	expect(
+		await settle(
+			() => runs.some((argv) => argv[2] === "totals"),
+			(found) => found,
+		),
+	).toBe(true);
+});
+
+test("a failed login is toasted with its reason", async ($, on) => {
+	engine(on, JSON.stringify(SUMMARY));
+	const toasts: string[] = [];
+	loginChild(
+		on,
+		[PENDING, { status: "failed", message: "The login code expired." }],
+		toasts,
+	);
+
+	await $.command.run({ command: "hashtrack-login" });
+	expect(
+		await settle(
+			() => toasts,
+			(t) => t.length > 0,
+		),
+	).toEqual(["Hashtrack: login failed. The login code expired."]);
+});
+
+test("/hashtrack-logout says what happened", async ($, on) => {
+	const { runs } = engine(
+		on,
+		JSON.stringify({ loggedIn: true, revoked: true }),
+	);
+	const { text } = await $.command.run({ command: "hashtrack-logout" });
+	expect(text).toBe("Hashtrack: logged out.");
+	expect(runs[0]?.slice(2)).toEqual(["logout"]);
+});

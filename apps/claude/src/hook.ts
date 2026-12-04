@@ -1,6 +1,4 @@
 import {
-	chmodSync,
-	existsSync,
 	linkSync,
 	mkdirSync,
 	readdirSync,
@@ -12,7 +10,11 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { type CloudConfig, Session } from "@hashtrack/core";
+import {
+	type CloudConfig,
+	readCloudConfig as readSharedCloudConfig,
+	Session,
+} from "@hashtrack/core";
 import { MARK, repoLabel } from "../hooks/brand";
 import {
 	buildBurst,
@@ -56,27 +58,15 @@ export function stateDir(): string {
 	return process.env.CLAUDE_PLUGIN_DATA || join(claudeDir(), "hashtrack");
 }
 
-/** `~/.claude/hashtrack/config.json`: `{ "token": "...", "url"?: "..." }`. */
+/**
+ * The shared `~/.hashtrack/config.json`. The pre-shared-config
+ * `~/.claude/hashtrack/config.json` moves there on the first read (only the
+ * file: that directory also holds the cursors when CLAUDE_PLUGIN_DATA is unset).
+ */
 export function readCloudConfig(): CloudConfig | undefined {
-	const file = join(claudeDir(), "hashtrack", "config.json");
-	if (!existsSync(file)) return undefined;
-
-	let cfg: { token?: unknown; url?: unknown };
-	try {
-		cfg = JSON.parse(readFileSync(file, "utf8"));
-	} catch {
-		return undefined;
-	}
-	if (typeof cfg.token !== "string") return undefined;
-
-	try {
-		chmodSync(file, 0o600);
-	} catch {}
-
-	return {
-		token: cfg.token,
-		...(typeof cfg.url === "string" ? { url: cfg.url } : {}),
-	};
+	return readSharedCloudConfig({
+		legacy: [join(claudeDir(), "hashtrack", "config.json")],
+	});
 }
 
 function cursorFile(sessionId: string): string {

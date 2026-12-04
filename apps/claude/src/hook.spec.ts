@@ -23,6 +23,7 @@ beforeEach(() => {
 	process.env.HASHTRACK_DIR = join(dir, "data");
 	process.env.CLAUDE_PLUGIN_DATA = join(dir, "plugin");
 	process.env.CLAUDE_CONFIG_DIR = join(dir, "config");
+	process.env.HASHTRACK_CONFIG_DIR = join(dir, "shared-config");
 });
 
 afterEach(() => {
@@ -211,6 +212,11 @@ describe("runHook", () => {
 		mkdirSync(config, { recursive: true });
 		writeFileSync(join(config, "config.json"), '{"token":"t"}');
 		expect((await runHook("start", input)).upload).toBe(true);
+		// the legacy ~/.claude/hashtrack/config.json moved to the shared file
+		expect(existsSync(join(config, "config.json"))).toBe(false);
+		expect(
+			readFileSync(join(dir, "shared-config", "config.json"), "utf8"),
+		).toContain('"t"');
 	});
 
 	test("a missing transcript records nothing", async () => {
