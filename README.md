@@ -28,15 +28,19 @@ Turns are kept in memory and written in a single append when the agent goes idle
 
 ##### Cloud sync
 
-Opt in by creating `~/.pi/hashtrack/config.json` (the pi root comes from `PI_CODING_AGENT_DIR`, so overriding the agent dir moves it too):
+Opt in by logging in: `/hashtrack:login` in pi, `/hashtrack-login` in OpenCode (TUI and Desktop) and Claude Code. Your browser opens the hashtrack authorize page. If you have no account yet, sign up there; the confirmation email brings you back to the same page. Confirm the code shown in your terminal, and the extension saves a token and starts syncing right away. Records from before the login are uploaded too. The terminal waits up to 15 minutes, so you have time to sign up. Each login creates a token named after the agent and machine (`pi on my-laptop`), listed on the cloud's tokens page. `/hashtrack:logout` (pi) or `/hashtrack-logout` revokes that token and stops syncing.
+
+Every agent shares one config file, `~/.hashtrack/config.json` (override the directory with `HASHTRACK_CONFIG_DIR`), so logging in once covers pi, OpenCode and Claude Code. Running sessions pick up a login or logout made in another agent after their next run. Set `HASHTRACK_NO_BROWSER=1` to get the link printed instead of opened, e.g. over SSH.
+
+The file looks like this and can also be written by hand:
 
 ```json
-{ "token": "..." }
+{ "token": "ht_..." }
 ```
 
-The file holds a Bearer token, so hashtrack tightens it to owner-only (`chmod 600`) the first time it reads it.
+The file holds a Bearer token, so hashtrack writes it owner-only and tightens it to `chmod 600` when it reads it. Older versions kept a config per agent (`~/.pi/hashtrack/config.json`, `~/.config/opencode/hashtrack/config.json`, `~/.claude/hashtrack/config.json`, or the old `witness` directories). The first agent that finds no shared file moves its old file into `~/.hashtrack/config.json`. After that, every agent deletes its old file once the shared one reads. Logout empties the shared file but never deletes it, so an old token cannot come back.
 
-`token` is required; `url` is optional and defaults to `https://www.hashtrack.ai`. When the file is present, records are `POST`ed to `<url>/api/ingest` as `{ "records": [...] }` with `Authorization: Bearer <token>`.
+`token` enables sync; `url` is optional and defaults to `https://www.hashtrack.ai`. When the file is present, records are `POST`ed to `<url>/api/ingest` as `{ "records": [...] }` with `Authorization: Bearer <token>`.
 - Every flushed record is uploaded immediately; on success it moves from `usage.jsonl` to `synced.jsonl`.
 - On session start, everything still in `usage.jsonl` (records from failed uploads, or from runs without cloud config) is uploaded in one batch, then moved.
 - `usage.jsonl` is therefore the pending queue and `synced.jsonl` the uploaded archive. Readers (dashboard, repo totals) see both.
@@ -46,7 +50,7 @@ Use the `www` host when setting `url` explicitly: the apex `hashtrack.ai` answer
 
 When a token is configured, the status total comes from `GET /api/project?rep=<repo>`: the cloud's token and cost totals for the project, including other machines and, for a claimed repository, every contributor. The endpoint returns aggregates only — no records, tools, skills or session detail. If the request fails the extension falls back to the local total, so a network outage never hides data. The endpoint contract is in [docs/cloud-api.md](docs/cloud-api.md).
 
-Auth flow (login, token refresh) is not implemented yet — the token is read as-is.
+To log in to another cloud (a local `bun run dev` of the cloud, say), put its `url` in the file first. Login uses it and keeps it, and logout removes only the token.
 
 ##### Dashboard server
 
@@ -102,7 +106,7 @@ bun run build:opencode
 { "plugins": ["/absolute/path/to/hashtrack/apps/opencode"] }
 ```
 
-The plugin shows the current repo total (`⣏ 12K · $0.42`, the favicon as an orange braille mark in terminals) in the terminal UI and in OpenCode Desktop (which draws the favicon itself), and adds a `/hashtrack` command that opens the project in your browser — the cloud project page when a backend is configured, otherwise the local dashboard. Cloud sync reads `~/.config/opencode/hashtrack/config.json` (same `{ "token", "url" }` shape as pi). See [apps/opencode/README.md](apps/opencode/README.md).
+The plugin shows the current repo total (`⣏ 12K · $0.42`, the favicon as an orange braille mark in terminals) in the terminal UI and in OpenCode Desktop (which draws the favicon itself), and adds a `/hashtrack` command that opens the project in your browser — the cloud project page when a backend is configured, otherwise the local dashboard. Log in with `/hashtrack-login` (see [Cloud sync](#cloud-sync)). See [apps/opencode/README.md](apps/opencode/README.md).
 
 ### Claude Code
 
@@ -116,7 +120,7 @@ claude plugin marketplace add HeapSoftGmbH/hashtrack
 claude plugin install hashtrack@hashtrack
 ```
 
-The plugin records usage from hooks and reads token counts from the session transcript. Claude Code transcripts carry no cost, so the plugin prices tokens from a built-in table of Anthropic API rates. Subagents get their own records. It also shows the repo total in the prompt footer, which opens a details pane; with cloud sync configured, the footer total comes from the cloud project summary. Hooks run `node`, so Node.js 18 or newer must be on `PATH`; without it the footer says so instead of showing a total. Cloud sync reads `~/.claude/hashtrack/config.json` (same `{ "token", "url" }` shape as pi). See [apps/claude/README.md](apps/claude/README.md).
+The plugin records usage from hooks and reads token counts from the session transcript. Claude Code transcripts carry no cost, so the plugin prices tokens from a built-in table of Anthropic API rates. Subagents get their own records. It also shows the repo total in the prompt footer, which opens a details pane; with cloud sync configured, the footer total comes from the cloud project summary. Hooks run `node`, so Node.js 18 or newer must be on `PATH`; without it the footer says so instead of showing a total. Log in with `/hashtrack-login` (see [Cloud sync](#cloud-sync)). See [apps/claude/README.md](apps/claude/README.md).
 
 `apps/copilot` is still a placeholder for an adapter using the same core. To add one: new `apps/<harness>` package, depend on `@hashtrack/core: workspace:*`, call `Session` on the harness's turn-end events, flush on idle/shutdown. See [AGENTS.md](AGENTS.md).
 
@@ -156,7 +160,7 @@ A new `apps/<harness>` adapter needs no pipeline changes — tagging `<app>-v0.1
 The project used to be called witness. Existing data keeps working:
 
 - `<git-root>/.witness/` is moved to `.hashtrack/` on the first write; readers fall back to the old directory until then, so no history is lost.
-- Cloud config is read from `~/.pi/hashtrack/config.json` (pi) or `~/.config/opencode/hashtrack/config.json` (opencode), falling back to the old `witness` directory.
+- An old cloud config in a per-agent `hashtrack` or `witness` directory is moved to the shared `~/.hashtrack/config.json` on the next read.
 - The packages are `@hashtrack/pi` and `@hashtrack/opencode`. The unscoped `witness-pi` / `witness-opencode` names hold the previous releases and are deprecated.
 - Slash commands are `/hashtrack:show` (pi) and `/hashtrack` (opencode). The record schema is unchanged.
 

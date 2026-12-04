@@ -2,14 +2,15 @@
 
 The hashtrack extensions talk to one HTTP API. `POST /api/ingest` uploads records;
 `GET /api/project` reads one project's token and cost totals back for the status
-badges. Both use the same personal API token.
+badges. Both use the same personal API token, which the extensions get from the
+browser login (`/cli/authorize` + `/api/cli/token`).
 
 The extensions never download records from the cloud. Opening the dashboard
 opens the cloud project page; the local `.hashtrack` viewer is only the
 fallback when no token is configured.
 
-Base URL is `https://www.hashtrack.ai` unless the adapter config sets
-`url` (`~/.pi/hashtrack/config.json` or `~/.config/opencode/hashtrack/config.json`).
+Base URL is `https://www.hashtrack.ai` unless the shared config
+(`~/.hashtrack/config.json`, shared by every adapter) sets `url`.
 
 Use the `www` host in `url` too. The apex `https://hashtrack.ai` answers with a
 cross-origin `308` to `www.hashtrack.ai`, and `fetch` drops the `Authorization`
@@ -21,7 +22,7 @@ header on cross-origin redirects, so the request reaches the API unauthenticated
 Every request carries the token as a Bearer token:
 
 ```http
-Authorization: Bearer wit_<token>
+Authorization: Bearer ht_<token>
 ```
 
 - Missing or invalid token → `401`.
@@ -29,13 +30,62 @@ Authorization: Bearer wit_<token>
   project endpoint returns aggregates from what that user may see, never raw
   records.
 
+Tokens start with `ht_`. The server still accepts the pre-rename `wit_` prefix.
+
+## Login
+
+A device-code style flow, so the extension never handles a password and new
+users can sign up on the way:
+
+1. The extension makes a random secret `code` (32 bytes, base64url) and shows
+   the user its short form, `userCode = sha256_hex(code)[0:8]`.
+2. It opens `<url>/cli/authorize?code=<code>`. A visitor who is not signed in is
+   sent to `/auth/login?redirectTo=…`. From there, sign-up keeps the redirect,
+   and the confirmation email returns to the authorize page. The page shows
+   `userCode` and the account. Confirming stores the approval, which is valid
+   for 10 minutes.
+3. Meanwhile the extension polls `POST /api/cli/token` every 2 s, for up to 15
+   minutes (long enough to sign up), and saves the token it gets.
+
+### `POST /api/cli/token`
+
+No auth header; the secret `code` is the credential.
+
+```json
+{ "code": "<code>", "name": "pi on my-laptop" }
+```
+
+| Status | Body                         | Meaning                                                |
+| ------ | ---------------------------- | ------------------------------------------------------ |
+| `200`  | `{ "token": "ht_..." }`      | Approved. The code is spent; a second redeem is `202`. |
+| `202`  | `{ "status": "pending" }`    | Not approved (yet). Keep polling.                      |
+| `400`  | `{ "error": "Bad request" }` | Malformed body. Stop.                                  |
+| `410`  | `{ "error": "Expired" }`     | Approved more than 10 minutes ago. Start over.         |
+| `500`  | `{ "error": "Internal error" }` | Keep polling.                                       |
+
+`name` labels the token on the cloud's tokens page; the extensions send
+`<harness> on <hostname>`.
+
+### `DELETE /api/cli/token`
+
+Logout: revokes the calling token.
+
+```http
+DELETE /api/cli/token
+Authorization: Bearer ht_<token>
+```
+
+`204` when revoked. `401` when the token is unknown, which the extensions treat as
+already logged out. Either way the extension removes the token from its config,
+and it does so even when the cloud is unreachable.
+
 ## `GET /api/project`
 
 Returns one project's token and cost totals, and nothing else.
 
 ```http
 GET /api/project?rep=<repository>
-Authorization: Bearer wit_<token>
+Authorization: Bearer ht_<token>
 ```
 
 ### Query parameters
@@ -86,7 +136,7 @@ Uploads up to 500 records. Used on flush and on startup for pending records.
 
 ```http
 POST /api/ingest
-Authorization: Bearer wit_<token>
+Authorization: Bearer ht_<token>
 Content-Type: application/json
 ```
 
